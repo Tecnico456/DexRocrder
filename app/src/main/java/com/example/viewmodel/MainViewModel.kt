@@ -5,13 +5,21 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.DexRecorderApplication
+import com.example.camera.UsbCameraDeviceManager
+import com.example.camera.UsbPermissionRequestResult
+import com.example.diagnostics.CrashDiagnosticReport
+import com.example.diagnostics.CrashDiagnosticsStore
 import com.example.editor.VideoEditorManager
 import com.example.model.AudioCaptureMode
 import com.example.model.BitrateOption
 import com.example.model.DexMiniBarMode
+import com.example.model.FacecamDisplayTarget
+import com.example.model.FacecamShape
+import com.example.model.FacecamSourceType
 import com.example.model.FpsOption
 import com.example.model.MiniBarCollapseBehavior
 import com.example.model.NotificationControlStyle
@@ -21,8 +29,12 @@ import com.example.model.RecordingStatus
 import com.example.model.ResolutionOption
 import com.example.model.ScreenCaptureMode
 import com.example.model.SettingsPreferences
+import com.example.model.UsbCameraDeviceInfo
+import com.example.model.UvcResolutionOption
+import com.example.overlay.OverlayDisplayMetrics
 import com.example.service.FloatingOverlayService
 import com.example.service.ScreenRecordingService
+import com.example.ui.KeyboardShortcutDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -41,6 +53,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val recordingStatus: StateFlow<RecordingStatus> = ScreenRecordingService.recordingStatus
+    val isFacecamActive: StateFlow<Boolean> = FloatingOverlayService.facecamActiveFlow
+    val usbCameraDevices: StateFlow<List<UsbCameraDeviceInfo>> = UsbCameraDeviceManager.connectedDevices
+    val supportedUvcResolutions: StateFlow<List<UvcResolutionOption>> = FloatingOverlayService.supportedUvcResolutionsFlow
+    val facecamNotice: StateFlow<String?> = FloatingOverlayService.facecamNoticeFlow
+    val facecamLastError: StateFlow<String?> = FloatingOverlayService.facecamLastErrorFlow
+    val latestCrashReport: StateFlow<CrashDiagnosticReport?> = CrashDiagnosticsStore.latestCrash
 
     private val _settings = MutableStateFlow(
         SettingsPreferences.load(application).also {
@@ -55,7 +73,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _editingStatusMessage = MutableStateFlow<String?>(null)
     val editingStatusMessage: StateFlow<String?> = _editingStatusMessage.asStateFlow()
 
+    private val _isHelpSheetOpen = MutableStateFlow(false)
+    val isHelpSheetOpen: StateFlow<Boolean> = _isHelpSheetOpen.asStateFlow()
+
+    fun toggleHelpSheet() {
+        _isHelpSheetOpen.value = !_isHelpSheetOpen.value
+    }
+
+    fun setHelpSheetOpen(open: Boolean) {
+        _isHelpSheetOpen.value = open
+    }
+
     init {
+        UsbCameraDeviceManager.ensureRegistered(application)
+
         // Sincroniza em tempo real o Switch da tela principal quando a bola é fechada pelo botão "X" ou arrastada para a lixeira
         viewModelScope.launch {
             FloatingOverlayService.switchSyncFlow.collect { enabled ->
@@ -64,6 +95,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _settings.value = synced
                     ScreenRecordingService.currentSettings = synced
                     SettingsPreferences.save(getApplication(), synced)
+                }
+            }
+        }
+
+        // Sincroniza ao vivo alterações rápidas feitas direto na janela flutuante da Webcam (formato / rotação / tamanho)
+        viewModelScope.launch {
+            FloatingOverlayService.facecamSettingsSyncFlow.collect { synced ->
+                if (synced != _settings.value) {
+                    _settings.value = synced
+                    ScreenRecordingService.currentSettings = synced
                 }
             }
         }
@@ -111,15 +152,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * a Mini Barra DeX, Mini Menu da Notificação, Pincel ou Facecam se estiverem ativos.
      */
     fun toggleFloatingBall(context: Context, enabled: Boolean) {
+        if (enabled && !Settings.canDrawOverlays(context)) {
+            updateSettings { it.copy(showFloatingBall = true) }
+            FloatingOverlayService.notifySwitchStateChanged(true)
+            return
+        }
         updateSettings { it.copy(showFloatingBall = enabled) }
         FloatingOverlayService.notifySwitchStateChanged(enabled)
         if (enabled) {
-            if (Settings.canDrawOverlays(context)) {
-                val intent = Intent(context, FloatingOverlayService::class.java).apply {
-                    action = FloatingOverlayService.ACTION_SHOW_BALL
-                }
-                context.startService(intent)
+            val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(context)
+            val intent = Intent(context, FloatingOverlayService::class.java).apply {
+                action = FloatingOverlayService.ACTION_SHOW_BALL
+                putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
             }
+            context.startService(intent)
         } else {
             val hideIntent = Intent(context, FloatingOverlayService::class.java).apply {
                 action = FloatingOverlayService.ACTION_HIDE_BALL
@@ -130,12 +176,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setDexMiniBarMode(context: Context, mode: DexMiniBarMode) {
         updateSettings { it.copy(dexMiniBarMode = mode) }
-        syncMiniBarIfRecording(context)
+        syncDexMiniBar(context)
     }
 
     fun setMiniBarCollapseBehavior(context: Context, behavior: MiniBarCollapseBehavior) {
         updateSettings { it.copy(miniBarCollapseBehavior = behavior) }
-        syncMiniBarIfRecording(context)
+        syncDexMiniBar(context)
+    }
+
+    fun setAutoShowDexMiniBarOnLaunch(context: Context, enabled: Boolean) {
+        updateSettings { it.copy(autoShowDexMiniBarOnLaunch = enabled) }
+        syncDexMiniBar(context)
+    }
+
+    fun setAutoCollapseDexMiniBarOnRecord(context: Context, enabled: Boolean) {
+        updateSettings { it.copy(autoCollapseDexMiniBarOnRecord = enabled) }
     }
 
     fun setNotificationStyle(context: Context, style: NotificationControlStyle) {
@@ -150,21 +205,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ScreenRecordingService.showOrUpdateControlNotification(context, forceUpdate = true)
     }
 
-    private fun syncMiniBarIfRecording(context: Context) {
+    fun syncDexMiniBar(context: Context) {
         val status = ScreenRecordingService.recordingStatus.value
         val activeRecording = ScreenRecordingService.isStartingOrRecording ||
             status is RecordingStatus.Recording ||
             status is RecordingStatus.Paused
-        if (activeRecording && Settings.canDrawOverlays(context)) {
+        val shouldShow = if (activeRecording) {
+            FloatingOverlayService.shouldShowDexMiniBar(context)
+        } else {
+            FloatingOverlayService.shouldShowDexMiniBarInStandby(context)
+        }
+        if (shouldShow && Settings.canDrawOverlays(context)) {
+            val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(context)
             val syncIntent = Intent(context, FloatingOverlayService::class.java).apply {
                 action = FloatingOverlayService.ACTION_SYNC_MINI_BAR
+                putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
             }
             context.startService(syncIntent)
-        } else if (!activeRecording && FloatingOverlayService.isDexMiniBarVisible) {
+        } else if (!shouldShow && FloatingOverlayService.isDexMiniBarVisible) {
             val hideIntent = Intent(context, FloatingOverlayService::class.java).apply {
                 action = FloatingOverlayService.ACTION_HIDE_MINI_BAR
             }
             context.startService(hideIntent)
+        }
+    }
+
+    fun toggleMiniBarCollapse(context: Context) {
+        if (!Settings.canDrawOverlays(context)) return
+        val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(context)
+        val intent = Intent(context, FloatingOverlayService::class.java).apply {
+            action = FloatingOverlayService.ACTION_TOGGLE_MINI_BAR_COLLAPSE
+            putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
+        }
+        context.startService(intent)
+    }
+
+    fun toggleBrushOverlay(context: Context) {
+        if (!Settings.canDrawOverlays(context)) return
+        val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(context)
+        val intent = Intent(context, FloatingOverlayService::class.java).apply {
+            action = FloatingOverlayService.ACTION_TOGGLE_BRUSH
+            putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
+        }
+        context.startService(intent)
+    }
+
+    fun switchFacecamSourceQuick(context: Context): FacecamSourceType {
+        val nextSource = FloatingOverlayService.computeNextFacecamSource(
+            context = context,
+            current = _settings.value.facecamSource
+        )
+        updateSettings { it.copy(facecamSource = nextSource) }
+        syncFacecamIfActive(context)
+        return nextSource
+    }
+
+    /**
+     * Atalho Ctrl + M:
+     * - Durante gravação ativa: silencia/reativa o microfone em tempo real no Mixer PCM sem interromper a gravação
+     *   (ou avisa se a gravação começou sem microfone).
+     * - Em modo Pronto (ocioso): alterna o microfone preservando o áudio interno (MIXED <-> INTERNAL_ONLY, MIC <-> MUTE).
+     */
+    fun toggleMicrophoneShortcut(): String {
+        return when (ScreenRecordingService.toggleLiveMicrophoneMute()) {
+            ScreenRecordingService.LiveMicToggleResult.MUTED ->
+                "Microfone silenciado ao vivo (áudio interno mantido)"
+            ScreenRecordingService.LiveMicToggleResult.UNMUTED ->
+                "Microfone reativado ao vivo"
+            ScreenRecordingService.LiveMicToggleResult.RECORDING_WITHOUT_MIC ->
+                "Gravação atual iniciada sem microfone"
+            ScreenRecordingService.LiveMicToggleResult.NOT_RECORDING -> {
+                val nextMode = KeyboardShortcutDispatcher.toggleMicrophoneMode(_settings.value.audioMode)
+                setAudioMode(nextMode)
+                "Áudio: ${nextMode.title}"
+            }
         }
     }
 
@@ -229,6 +343,167 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 action = FloatingOverlayService.ACTION_UPDATE_MINI_BAR_STYLE
                 putExtra(FloatingOverlayService.EXTRA_MINI_BAR_SIZE_PERCENT, sizePercent)
                 putExtra(FloatingOverlayService.EXTRA_MINI_BAR_OPACITY_PERCENT, opacityPercent)
+            }
+            context.startService(intent)
+        }
+    }
+
+    // --- Controles Webcam Pro & Câmera USB (UVC) ---
+
+    fun refreshUsbCameras(context: Context) {
+        UsbCameraDeviceManager.ensureRegistered(context)
+        UsbCameraDeviceManager.refreshDevices(context)
+    }
+
+    fun setFacecamSource(context: Context, source: FacecamSourceType) {
+        updateSettings { it.copy(facecamSource = source) }
+        syncFacecamIfActive(context)
+    }
+
+    fun setFacecamShape(context: Context, shape: FacecamShape) {
+        updateSettings { it.copy(facecamShape = shape) }
+        syncFacecamIfActive(context)
+    }
+
+    fun setFacecamSizePercent(context: Context, sizePercent: Int) {
+        val sanitized = SettingsPreferences.sanitizeFacecamSizePercent(sizePercent)
+        updateSettings { it.copy(facecamSizePercent = sanitized) }
+        syncFacecamIfActive(context)
+    }
+
+    fun setFacecamOpacityPercent(context: Context, opacityPercent: Int) {
+        val sanitized = SettingsPreferences.sanitizeFacecamOpacityPercent(opacityPercent)
+        updateSettings { it.copy(facecamOpacityPercent = sanitized) }
+        syncFacecamIfActive(context)
+    }
+
+    fun setFacecamMirrorHorizontal(context: Context, mirror: Boolean) {
+        updateSettings { it.copy(facecamMirrorHorizontal = mirror) }
+        syncFacecamIfActive(context)
+    }
+
+    fun setFacecamRotationDegrees(context: Context, degrees: Int) {
+        val sanitized = SettingsPreferences.sanitizeFacecamRotation(degrees)
+        updateSettings { it.copy(facecamRotationDegrees = sanitized) }
+        syncFacecamIfActive(context)
+    }
+
+    fun setFacecamDisplayTarget(context: Context, target: FacecamDisplayTarget) {
+        updateSettings { it.copy(facecamDisplayTarget = target) }
+        syncFacecamIfActive(context)
+    }
+
+    fun setPreferredUsbDevice(context: Context, deviceKey: String) {
+        updateSettings { it.copy(facecamPreferredUsbDeviceKey = deviceKey) }
+        syncFacecamIfActive(context)
+    }
+
+    fun setFacecamUsbResolution(context: Context, option: UvcResolutionOption) {
+        updateSettings {
+            it.copy(
+                facecamUsbWidth = option.width,
+                facecamUsbHeight = option.height,
+                facecamUsbFps = option.fps
+            )
+        }
+        syncFacecamIfActive(context)
+    }
+
+    fun resetFacecamStyle(context: Context) {
+        updateSettings {
+            it.copy(
+                facecamShape = FacecamShape.RECTANGLE_16_9,
+                facecamSizePercent = SettingsPreferences.DEFAULT_FACECAM_SIZE_PERCENT,
+                facecamOpacityPercent = SettingsPreferences.DEFAULT_FACECAM_OPACITY_PERCENT,
+                facecamMirrorHorizontal = false,
+                facecamRotationDegrees = 0
+            )
+        }
+        syncFacecamIfActive(context)
+    }
+
+    fun requestUsbCameraPermission(context: Context): UsbPermissionRequestResult {
+        return UsbCameraDeviceManager.requestUsbPermissionIfCameraGranted(
+            context = context,
+            preferredKey = _settings.value.facecamPreferredUsbDeviceKey
+        )
+    }
+
+    fun toggleFacecamOverlay(context: Context) {
+        if (!Settings.canDrawOverlays(context)) {
+            FloatingOverlayService.reportFacecamError(
+                "Permissão de sobreposição (Exibir sobre outros apps) não concedida."
+            )
+            return
+        }
+        if (FloatingOverlayService.isFacecamActive) {
+            closeFacecamOverlay(context)
+            return
+        }
+        startFacecamServiceSafely(context, FloatingOverlayService.ACTION_TOGGLE_FACECAM)
+    }
+
+    fun openFacecamOverlay(context: Context) {
+        if (!Settings.canDrawOverlays(context)) {
+            FloatingOverlayService.reportFacecamError(
+                "Permissão de sobreposição (Exibir sobre outros apps) não concedida."
+            )
+            return
+        }
+        startFacecamServiceSafely(context, FloatingOverlayService.ACTION_OPEN_FACECAM)
+    }
+
+    private fun startFacecamServiceSafely(context: Context, actionName: String) {
+        FloatingOverlayService.clearFacecamLastError()
+        val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(context)
+        val intent = Intent(context, FloatingOverlayService::class.java).apply {
+            action = actionName
+            putExtra(FloatingOverlayService.EXTRA_STARTED_AS_FOREGROUND, false)
+            putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
+        }
+        // Acionado a partir da Activity/UI visível: usa startService() normal (evita ForegroundServiceDidNotStartInTimeException)
+        try {
+            context.startService(intent)
+        } catch (err: Throwable) {
+            FloatingOverlayService.reportFacecamError(
+                "Falha ao iniciar serviço da Webcam (${err.javaClass.simpleName}: ${err.message ?: "erro"})"
+            )
+        }
+    }
+
+    fun closeFacecamOverlay(context: Context) {
+        val intent = Intent(context, FloatingOverlayService::class.java).apply {
+            action = FloatingOverlayService.ACTION_CLOSE_FACECAM
+        }
+        context.startService(intent)
+    }
+
+    fun clearFacecamNotice() {
+        FloatingOverlayService.clearFacecamNotice()
+    }
+
+    fun clearFacecamLastError() {
+        FloatingOverlayService.clearFacecamLastError()
+    }
+
+    fun reportFacecamError(message: String) {
+        FloatingOverlayService.reportFacecamError(message)
+    }
+
+    fun clearCrashDiagnostics(context: Context) {
+        CrashDiagnosticsStore.clear(context)
+    }
+
+    fun refreshCrashDiagnostics(context: Context) {
+        CrashDiagnosticsStore.refreshFromDiskAndSystem(context)
+    }
+
+    private fun syncFacecamIfActive(context: Context) {
+        if (Settings.canDrawOverlays(context) && FloatingOverlayService.isFacecamActive) {
+            val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(context)
+            val intent = Intent(context, FloatingOverlayService::class.java).apply {
+                action = FloatingOverlayService.ACTION_UPDATE_FACECAM_CONFIG
+                putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
             }
             context.startService(intent)
         }

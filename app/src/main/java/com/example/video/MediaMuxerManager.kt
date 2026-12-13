@@ -26,7 +26,8 @@ import java.nio.ByteBuffer
 class MediaMuxerManager(
     outputPath: String? = null,
     outputFd: FileDescriptor? = null,
-    private val expectedTrackCount: Int = 2
+    private val expectedTrackCount: Int = 2,
+    private val pauseSyncCoordinator: RecordingPauseSyncCoordinator? = null
 ) {
     companion object {
         private const val TAG = "DexMuxerManager"
@@ -125,6 +126,10 @@ class MediaMuxerManager(
     fun writeSampleData(trackIndex: Int, encodedData: ByteBuffer, bufferInfo: MediaCodec.BufferInfo) {
         synchronized(muxerLock) {
             if (isMuxerStarted) {
+                val sync = pauseSyncCoordinator
+                if (sync != null && (sync.isPaused || sync.wasStoppedWhilePausedOrBlocked)) {
+                    return
+                }
                 if (bufferInfo.size <= 0 || (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
                     return
                 }

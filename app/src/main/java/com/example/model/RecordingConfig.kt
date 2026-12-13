@@ -129,9 +129,22 @@ data class RecordingSettings(
     val floatingBallOpacity: Float = 0.85f,
     val floatingBubbleSizePercent: Int = SettingsPreferences.DEFAULT_BUBBLE_SIZE_PERCENT,
     val enableFacecam: Boolean = false,
+    val facecamSource: FacecamSourceType = FacecamSourceType.INTERNAL_FRONT,
+    val facecamShape: FacecamShape = FacecamShape.RECTANGLE_16_9,
+    val facecamSizePercent: Int = SettingsPreferences.DEFAULT_FACECAM_SIZE_PERCENT,
+    val facecamOpacityPercent: Int = SettingsPreferences.DEFAULT_FACECAM_OPACITY_PERCENT,
+    val facecamMirrorHorizontal: Boolean = true,
+    val facecamRotationDegrees: Int = 0,
+    val facecamDisplayTarget: FacecamDisplayTarget = FacecamDisplayTarget.DEX_MONITOR,
+    val facecamPreferredUsbDeviceKey: String = "",
+    val facecamUsbWidth: Int = UvcResolutionSelector.DEFAULT_WIDTH,
+    val facecamUsbHeight: Int = UvcResolutionSelector.DEFAULT_HEIGHT,
+    val facecamUsbFps: Int = UvcResolutionSelector.DEFAULT_FPS,
     val enableBrush: Boolean = false,
     val useHevcCodec: Boolean = false, // H.265 vs H.264
     val dexMiniBarMode: DexMiniBarMode = DexMiniBarMode.DEX_ONLY,
+    val autoShowDexMiniBarOnLaunch: Boolean = true,
+    val autoCollapseDexMiniBarOnRecord: Boolean = true,
     val miniBarCollapseBehavior: MiniBarCollapseBehavior = MiniBarCollapseBehavior.COLLAPSE_TO_EDGE_TAB,
     val dexMiniBarSizePercent: Int = SettingsPreferences.DEFAULT_MINI_BAR_SIZE_PERCENT,
     val dexMiniBarOpacityPercent: Int = SettingsPreferences.DEFAULT_MINI_BAR_OPACITY_PERCENT,
@@ -180,6 +193,15 @@ object SettingsPreferences {
     const val DEFAULT_MINI_BAR_OPACITY_PERCENT = 90
     const val SLIDER_STEP_PERCENT = 5
 
+    const val MIN_FACECAM_SIZE_PERCENT = 60
+    const val MAX_FACECAM_SIZE_PERCENT = 300
+    const val FACECAM_SIZE_STEP_PERCENT = 10
+    const val DEFAULT_FACECAM_SIZE_PERCENT = 120
+
+    const val MIN_FACECAM_OPACITY_PERCENT = 30
+    const val MAX_FACECAM_OPACITY_PERCENT = 100
+    const val DEFAULT_FACECAM_OPACITY_PERCENT = 100
+
     fun sanitizeSizePercent(value: Int): Int {
         val clamped = value.coerceIn(MIN_SIZE_PERCENT, MAX_SIZE_PERCENT)
         val snapped = ((clamped + SIZE_SLIDER_STEP_PERCENT / 2) / SIZE_SLIDER_STEP_PERCENT) * SIZE_SLIDER_STEP_PERCENT
@@ -190,6 +212,28 @@ object SettingsPreferences {
         val clamped = value.coerceIn(MIN_MINI_BAR_OPACITY_PERCENT, MAX_MINI_BAR_OPACITY_PERCENT)
         val snapped = ((clamped + OPACITY_SLIDER_STEP_PERCENT / 2) / OPACITY_SLIDER_STEP_PERCENT) * OPACITY_SLIDER_STEP_PERCENT
         return snapped.coerceIn(MIN_MINI_BAR_OPACITY_PERCENT, MAX_MINI_BAR_OPACITY_PERCENT)
+    }
+
+    fun sanitizeFacecamSizePercent(value: Int): Int {
+        val clamped = value.coerceIn(MIN_FACECAM_SIZE_PERCENT, MAX_FACECAM_SIZE_PERCENT)
+        val snapped = ((clamped + FACECAM_SIZE_STEP_PERCENT / 2) / FACECAM_SIZE_STEP_PERCENT) * FACECAM_SIZE_STEP_PERCENT
+        return snapped.coerceIn(MIN_FACECAM_SIZE_PERCENT, MAX_FACECAM_SIZE_PERCENT)
+    }
+
+    fun sanitizeFacecamOpacityPercent(value: Int): Int {
+        val clamped = value.coerceIn(MIN_FACECAM_OPACITY_PERCENT, MAX_FACECAM_OPACITY_PERCENT)
+        val snapped = ((clamped + OPACITY_SLIDER_STEP_PERCENT / 2) / OPACITY_SLIDER_STEP_PERCENT) * OPACITY_SLIDER_STEP_PERCENT
+        return snapped.coerceIn(MIN_FACECAM_OPACITY_PERCENT, MAX_FACECAM_OPACITY_PERCENT)
+    }
+
+    fun sanitizeFacecamRotation(degrees: Int): Int {
+        val normalized = ((degrees % 360) + 360) % 360
+        return when {
+            normalized in 45..134 -> 90
+            normalized in 135..224 -> 180
+            normalized in 225..314 -> 270
+            else -> 0
+        }
     }
 
     fun computeEdgeTabAlpha(opacityPercent: Int): Float {
@@ -210,9 +254,24 @@ object SettingsPreferences {
     private const val KEY_FLOATING_BALL_OPACITY = "floating_ball_opacity"
     private const val KEY_FLOATING_BUBBLE_SIZE_PERCENT = "floating_bubble_size_percent"
     private const val KEY_ENABLE_FACECAM = "enable_facecam"
+    private const val KEY_FACECAM_SOURCE = "facecam_source"
+    private const val KEY_FACECAM_SHAPE = "facecam_shape"
+    private const val KEY_FACECAM_SIZE_PERCENT = "facecam_size_percent"
+    private const val KEY_FACECAM_OPACITY_PERCENT = "facecam_opacity_percent"
+    private const val KEY_FACECAM_MIRROR_H = "facecam_mirror_horizontal"
+    private const val KEY_FACECAM_ROTATION_DEG = "facecam_rotation_degrees"
+    private const val KEY_FACECAM_DISPLAY_TARGET = "facecam_display_target"
+    private const val KEY_FACECAM_USB_DEVICE_KEY = "facecam_preferred_usb_device_key"
+    private const val KEY_FACECAM_USB_WIDTH = "facecam_usb_width"
+    private const val KEY_FACECAM_USB_HEIGHT = "facecam_usb_height"
+    private const val KEY_FACECAM_USB_FPS = "facecam_usb_fps"
+    private const val KEY_FACECAM_POS_X = "facecam_pos_x"
+    private const val KEY_FACECAM_POS_Y = "facecam_pos_y"
     private const val KEY_ENABLE_BRUSH = "enable_brush"
     private const val KEY_USE_HEVC_CODEC = "use_hevc_codec"
     private const val KEY_DEX_MINI_BAR_MODE = "dex_mini_bar_mode"
+    private const val KEY_AUTO_SHOW_MINI_BAR_ON_LAUNCH = "auto_show_dex_mini_bar_on_launch"
+    private const val KEY_AUTO_COLLAPSE_MINI_BAR_ON_RECORD = "auto_collapse_dex_mini_bar_on_record"
     private const val KEY_MINI_BAR_COLLAPSE_BEHAVIOR = "mini_bar_collapse_behavior"
     private const val KEY_DEX_MINI_BAR_SIZE_PERCENT = "dex_mini_bar_size_percent"
     private const val KEY_DEX_MINI_BAR_OPACITY_PERCENT = "dex_mini_bar_opacity_percent"
@@ -238,9 +297,22 @@ object SettingsPreferences {
             putFloat(KEY_FLOATING_BALL_OPACITY, settings.floatingBallOpacity)
             putInt(KEY_FLOATING_BUBBLE_SIZE_PERCENT, sanitizeSizePercent(settings.floatingBubbleSizePercent))
             putBoolean(KEY_ENABLE_FACECAM, settings.enableFacecam)
+            putString(KEY_FACECAM_SOURCE, settings.facecamSource.name)
+            putString(KEY_FACECAM_SHAPE, settings.facecamShape.name)
+            putInt(KEY_FACECAM_SIZE_PERCENT, sanitizeFacecamSizePercent(settings.facecamSizePercent))
+            putInt(KEY_FACECAM_OPACITY_PERCENT, sanitizeFacecamOpacityPercent(settings.facecamOpacityPercent))
+            putBoolean(KEY_FACECAM_MIRROR_H, settings.facecamMirrorHorizontal)
+            putInt(KEY_FACECAM_ROTATION_DEG, sanitizeFacecamRotation(settings.facecamRotationDegrees))
+            putString(KEY_FACECAM_DISPLAY_TARGET, settings.facecamDisplayTarget.name)
+            putString(KEY_FACECAM_USB_DEVICE_KEY, settings.facecamPreferredUsbDeviceKey)
+            putInt(KEY_FACECAM_USB_WIDTH, settings.facecamUsbWidth.coerceIn(320, 3840))
+            putInt(KEY_FACECAM_USB_HEIGHT, settings.facecamUsbHeight.coerceIn(240, 2160))
+            putInt(KEY_FACECAM_USB_FPS, settings.facecamUsbFps.coerceIn(15, 60))
             putBoolean(KEY_ENABLE_BRUSH, settings.enableBrush)
             putBoolean(KEY_USE_HEVC_CODEC, settings.useHevcCodec)
             putString(KEY_DEX_MINI_BAR_MODE, settings.dexMiniBarMode.name)
+            putBoolean(KEY_AUTO_SHOW_MINI_BAR_ON_LAUNCH, settings.autoShowDexMiniBarOnLaunch)
+            putBoolean(KEY_AUTO_COLLAPSE_MINI_BAR_ON_RECORD, settings.autoCollapseDexMiniBarOnRecord)
             putString(KEY_MINI_BAR_COLLAPSE_BEHAVIOR, settings.miniBarCollapseBehavior.name)
             putInt(KEY_DEX_MINI_BAR_SIZE_PERCENT, sanitizeSizePercent(settings.dexMiniBarSizePercent))
             putInt(KEY_DEX_MINI_BAR_OPACITY_PERCENT, sanitizeMiniBarOpacityPercent(settings.dexMiniBarOpacityPercent))
@@ -265,6 +337,10 @@ object SettingsPreferences {
             defaults.miniBarCollapseBehavior.name
         ) ?: defaults.miniBarCollapseBehavior.name
         val notifStyleName = prefs.getString(KEY_NOTIFICATION_STYLE, defaults.notificationStyle.name) ?: defaults.notificationStyle.name
+        val facecamSourceName = prefs.getString(KEY_FACECAM_SOURCE, defaults.facecamSource.name) ?: defaults.facecamSource.name
+        val facecamShapeName = prefs.getString(KEY_FACECAM_SHAPE, defaults.facecamShape.name) ?: defaults.facecamShape.name
+        val facecamDisplayName = prefs.getString(KEY_FACECAM_DISPLAY_TARGET, defaults.facecamDisplayTarget.name)
+            ?: defaults.facecamDisplayTarget.name
 
         val captureMode = runCatching { ScreenCaptureMode.valueOf(captureModeName) }.getOrDefault(defaults.captureMode)
         val resolution = runCatching { ResolutionOption.valueOf(resolutionName) }.getOrDefault(defaults.resolution)
@@ -276,6 +352,12 @@ object SettingsPreferences {
             .getOrDefault(defaults.miniBarCollapseBehavior)
         val notifStyle = runCatching { NotificationControlStyle.valueOf(notifStyleName) }
             .getOrDefault(defaults.notificationStyle)
+        val facecamSource = runCatching { FacecamSourceType.valueOf(facecamSourceName) }
+            .getOrDefault(defaults.facecamSource)
+        val facecamShape = runCatching { FacecamShape.valueOf(facecamShapeName) }
+            .getOrDefault(defaults.facecamShape)
+        val facecamDisplayTarget = runCatching { FacecamDisplayTarget.valueOf(facecamDisplayName) }
+            .getOrDefault(defaults.facecamDisplayTarget)
 
         val bubbleSize = sanitizeSizePercent(
             prefs.getInt(KEY_FLOATING_BUBBLE_SIZE_PERCENT, defaults.floatingBubbleSizePercent)
@@ -285,6 +367,15 @@ object SettingsPreferences {
         )
         val miniBarOpacity = sanitizeMiniBarOpacityPercent(
             prefs.getInt(KEY_DEX_MINI_BAR_OPACITY_PERCENT, defaults.dexMiniBarOpacityPercent)
+        )
+        val facecamSize = sanitizeFacecamSizePercent(
+            prefs.getInt(KEY_FACECAM_SIZE_PERCENT, defaults.facecamSizePercent)
+        )
+        val facecamOpacity = sanitizeFacecamOpacityPercent(
+            prefs.getInt(KEY_FACECAM_OPACITY_PERCENT, defaults.facecamOpacityPercent)
+        )
+        val facecamRotation = sanitizeFacecamRotation(
+            prefs.getInt(KEY_FACECAM_ROTATION_DEG, defaults.facecamRotationDegrees)
         )
 
         return RecordingSettings(
@@ -305,9 +396,28 @@ object SettingsPreferences {
                 .coerceIn(0.2f, 1.0f),
             floatingBubbleSizePercent = bubbleSize,
             enableFacecam = prefs.getBoolean(KEY_ENABLE_FACECAM, defaults.enableFacecam),
+            facecamSource = facecamSource,
+            facecamShape = facecamShape,
+            facecamSizePercent = facecamSize,
+            facecamOpacityPercent = facecamOpacity,
+            facecamMirrorHorizontal = prefs.getBoolean(KEY_FACECAM_MIRROR_H, defaults.facecamMirrorHorizontal),
+            facecamRotationDegrees = facecamRotation,
+            facecamDisplayTarget = facecamDisplayTarget,
+            facecamPreferredUsbDeviceKey = prefs.getString(KEY_FACECAM_USB_DEVICE_KEY, "") ?: "",
+            facecamUsbWidth = prefs.getInt(KEY_FACECAM_USB_WIDTH, defaults.facecamUsbWidth).coerceIn(320, 3840),
+            facecamUsbHeight = prefs.getInt(KEY_FACECAM_USB_HEIGHT, defaults.facecamUsbHeight).coerceIn(240, 2160),
+            facecamUsbFps = prefs.getInt(KEY_FACECAM_USB_FPS, defaults.facecamUsbFps).coerceIn(15, 60),
             enableBrush = prefs.getBoolean(KEY_ENABLE_BRUSH, defaults.enableBrush),
             useHevcCodec = prefs.getBoolean(KEY_USE_HEVC_CODEC, defaults.useHevcCodec),
             dexMiniBarMode = miniBarMode,
+            autoShowDexMiniBarOnLaunch = prefs.getBoolean(
+                KEY_AUTO_SHOW_MINI_BAR_ON_LAUNCH,
+                defaults.autoShowDexMiniBarOnLaunch
+            ),
+            autoCollapseDexMiniBarOnRecord = prefs.getBoolean(
+                KEY_AUTO_COLLAPSE_MINI_BAR_ON_RECORD,
+                defaults.autoCollapseDexMiniBarOnRecord
+            ),
             miniBarCollapseBehavior = collapseBehavior,
             dexMiniBarSizePercent = miniBarSize,
             dexMiniBarOpacityPercent = miniBarOpacity,
@@ -331,6 +441,21 @@ object SettingsPreferences {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val x = prefs.getInt(KEY_MINI_BAR_POS_X, POS_UNSET)
         val y = prefs.getInt(KEY_MINI_BAR_POS_Y, POS_UNSET)
+        return if (x != POS_UNSET && y != POS_UNSET) Pair(x, y) else null
+    }
+
+    fun saveFacecamPosition(context: Context, x: Int, y: Int) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putInt(KEY_FACECAM_POS_X, x)
+            .putInt(KEY_FACECAM_POS_Y, y)
+            .apply()
+    }
+
+    fun loadFacecamPosition(context: Context): Pair<Int, Int>? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val x = prefs.getInt(KEY_FACECAM_POS_X, POS_UNSET)
+        val y = prefs.getInt(KEY_FACECAM_POS_Y, POS_UNSET)
         return if (x != POS_UNSET && y != POS_UNSET) Pair(x, y) else null
     }
 }

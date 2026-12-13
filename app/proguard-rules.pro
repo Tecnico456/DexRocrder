@@ -19,3 +19,7 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Keep lazy-loaded UVC controller instantiated via reflection in LazyUvcControllerFactory
+-keep class com.example.camera.UvcCameraController { *; }
+

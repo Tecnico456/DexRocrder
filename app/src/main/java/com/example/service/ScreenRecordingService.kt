@@ -74,6 +74,13 @@ import java.io.File
  */
 class ScreenRecordingService : Service() {
 
+    enum class LiveMicToggleResult {
+        MUTED,
+        UNMUTED,
+        RECORDING_WITHOUT_MIC,
+        NOT_RECORDING
+    }
+
     companion object {
         private const val LEGACY_CHANNEL_ID = "dex_recorder_channel"
         const val CHANNEL_ID = "dex_recorder_control_channel_v2"
@@ -115,6 +122,12 @@ class ScreenRecordingService : Service() {
         private val _recordingStatus = MutableStateFlow<RecordingStatus>(RecordingStatus.Idle)
         val recordingStatus: StateFlow<RecordingStatus> = _recordingStatus.asStateFlow()
 
+        private val _liveMicMuted = MutableStateFlow(false)
+        val liveMicMuted: StateFlow<Boolean> = _liveMicMuted.asStateFlow()
+
+        @Volatile
+        private var activeAudioPipeline: AudioCaptureAndEncoder? = null
+
         var currentSettings = RecordingSettings()
 
         @Volatile
@@ -129,11 +142,33 @@ class ScreenRecordingService : Service() {
         private var lastNotifiedSignature: String? = null
 
         /**
+         * Alterna o mudo do microfone em tempo real no Mixer PCM durante uma gravação ativa
+         * sem interromper o vídeo nem o áudio interno.
+         */
+        fun toggleLiveMicrophoneMute(): LiveMicToggleResult {
+            val status = _recordingStatus.value
+            val active = isStartingOrRecording ||
+                status is RecordingStatus.Recording ||
+                status is RecordingStatus.Paused
+            if (!active) return LiveMicToggleResult.NOT_RECORDING
+
+            val pipeline = activeAudioPipeline
+            if (pipeline == null || !pipeline.supportsLiveMicMute()) {
+                return LiveMicToggleResult.RECORDING_WITHOUT_MIC
+            }
+            val newMuted = !pipeline.isMicMuted()
+            pipeline.setMicMuted(newMuted)
+            _liveMicMuted.value = newMuted
+            return if (newMuted) LiveMicToggleResult.MUTED else LiveMicToggleResult.UNMUTED
+        }
+
+        /**
          * Prepara o estado imediatamente após o usuário aprovar o MediaProjection na MainActivity,
          * evitando que onResume() ou outros serviços sobrescrevam a notificação com o estado ocioso.
          */
         fun prepareForRecordingStart() {
             isStartingOrRecording = true
+            _liveMicMuted.value = false
             chronometerBaseRealtime = SystemClock.elapsedRealtime()
             lastNotifiedSignature = null
             _recordingStatus.value = RecordingStatus.Recording(0L)
@@ -667,6 +702,7 @@ class ScreenRecordingService : Service() {
 
     private var mediaProjection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
+    private var pauseSyncCoordinator: com.example.video.RecordingPauseSyncCoordinator? = null
     private var muxerManager: MediaMuxerManager? = null
     private var videoEncoder: ScreenVideoEncoder? = null
     private var audioPipeline: AudioCaptureAndEncoder? = null
@@ -681,6 +717,7 @@ class ScreenRecordingService : Service() {
     private var screenDpi = 320
     private val isStopping = java.util.concurrent.atomic.AtomicBoolean(false)
     private var dismissNotificationOnStop = false
+    private var activeRecordingDisplayId: Int? = null
 
     /**
      * BroadcastReceiver to immediately listen for user action clicks
@@ -732,6 +769,13 @@ class ScreenRecordingService : Service() {
             ACTION_START -> {
                 dismissNotificationOnStop = false
                 currentSettings = SettingsPreferences.load(this)
+                val targetDisplayFromIntent = intent.takeIf { it.hasExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID) }
+                    ?.getIntExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, -1)
+                    ?.takeIf { it >= 0 }
+                if (targetDisplayFromIntent != null) {
+                    activeRecordingDisplayId = targetDisplayFromIntent
+                    com.example.overlay.OverlayDisplayMetrics.rememberActiveDisplayId(targetDisplayFromIntent)
+                }
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -791,8 +835,13 @@ class ScreenRecordingService : Service() {
     }
 
     private fun forwardOverlayAction(overlayAction: String) {
+        val preferredDisplayId = activeRecordingDisplayId
+            ?: com.example.overlay.OverlayDisplayMetrics.getLastKnownExternalDisplayId()
         val overlayIntent = Intent(this, FloatingOverlayService::class.java).apply {
             action = overlayAction
+            if (preferredDisplayId != null) {
+                putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, preferredDisplayId)
+            }
         }
         startService(overlayIntent)
     }
@@ -943,7 +992,16 @@ class ScreenRecordingService : Service() {
                 mediaStoreOutput = output
 
                 val expectedTracks = if (currentSettings.audioMode == AudioCaptureMode.MUTE) 1 else 2
-                muxerManager = MediaMuxerManager(outputFd = output.pfd.fileDescriptor, expectedTrackCount = expectedTracks)
+                val syncCoord = com.example.video.RecordingPauseSyncCoordinator(
+                    targetFps = currentSettings.fps.fps,
+                    sampleRate = AudioCaptureAndEncoder.SAMPLE_RATE
+                )
+                pauseSyncCoordinator = syncCoord
+                muxerManager = MediaMuxerManager(
+                    outputFd = output.pfd.fileDescriptor,
+                    expectedTrackCount = expectedTracks,
+                    pauseSyncCoordinator = syncCoord
+                )
 
                 // Initialize Video Encoder (with KEY_PRIORITY, KEY_OPERATING_RATE, dynamic bitrate, and VideoCapabilities fallback)
                 val videoEnc = ScreenVideoEncoder(
@@ -954,7 +1012,8 @@ class ScreenRecordingService : Service() {
                     fps = currentSettings.fps.fps,
                     bitrate = currentSettings.bitrate.bps,
                     useHevc = currentSettings.useHevcCodec,
-                    muxerManager = muxerManager!!
+                    muxerManager = muxerManager!!,
+                    syncCoordinator = syncCoord
                 )
                 videoEnc.prepare()
                 videoWidth = videoEnc.actualWidth
@@ -970,11 +1029,17 @@ class ScreenRecordingService : Service() {
                         audioMode = currentSettings.audioMode,
                         muxerManager = muxerManager!!,
                         internalVolume = currentSettings.internalAudioVolume,
-                        micVolume = currentSettings.micAudioVolume
+                        micVolume = currentSettings.micAudioVolume,
+                        syncCoordinator = syncCoord
                     )
                     audioPipe.prepare()
                     audioPipe.start()
                     audioPipeline = audioPipe
+                    activeAudioPipeline = audioPipe
+                    _liveMicMuted.value = false
+                } else {
+                    activeAudioPipeline = null
+                    _liveMicMuted.value = false
                 }
 
                 recordedDurationMs = 0L
@@ -1118,6 +1183,7 @@ class ScreenRecordingService : Service() {
         if (chronometerBaseRealtime > 0L) {
             recordedDurationMs = (SystemClock.elapsedRealtime() - chronometerBaseRealtime).coerceAtLeast(recordedDurationMs)
         }
+        pauseSyncCoordinator?.pause()
         videoEncoder?.pause()
         audioPipeline?.pause()
         _recordingStatus.value = RecordingStatus.Paused(recordedDurationMs)
@@ -1135,6 +1201,7 @@ class ScreenRecordingService : Service() {
         if (!isPaused) return
         isPaused = false
         chronometerBaseRealtime = SystemClock.elapsedRealtime() - recordedDurationMs
+        pauseSyncCoordinator?.resume()
         videoEncoder?.resume()
         audioPipeline?.resume()
         _recordingStatus.value = RecordingStatus.Recording(recordedDurationMs)
@@ -1156,6 +1223,11 @@ class ScreenRecordingService : Service() {
             Log.d(tag, "stopRecordingSession() já em execução. Ignorando chamada duplicada.")
             return
         }
+        // Cuidado #1: libera imediatamente qualquer estado de pausa/barreira IDR antes de parar áudio/vídeo/muxer
+        pauseSyncCoordinator?.markStopping()
+        pauseSyncCoordinator = null
+        isPaused = false
+
         _recordingStatus.value = RecordingStatus.Stopping
         timerJob?.cancel()
         timerJob = null
@@ -1164,6 +1236,8 @@ class ScreenRecordingService : Service() {
         val shouldDismiss = dismissNotificationOnStop
         val audioToStop = audioPipeline
         audioPipeline = null
+        activeAudioPipeline = null
+        _liveMicMuted.value = false
         val videoToStop = videoEncoder
         videoEncoder = null
         val muxerToStop = muxerManager

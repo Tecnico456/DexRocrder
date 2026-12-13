@@ -57,6 +57,7 @@ import com.example.model.DexMiniBarMode
 import com.example.model.MiniBarCollapseBehavior
 import com.example.model.NotificationControlStyle
 import com.example.model.ResolutionOption
+import com.example.ui.components.CrashDiagnosticsCard
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.RedDark
 import com.example.ui.theme.RedPrimary
@@ -71,6 +72,7 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val latestCrashReport by viewModel.latestCrashReport.collectAsStateWithLifecycle()
     val hasOverlayPermission = Settings.canDrawOverlays(context)
 
     Column(
@@ -85,6 +87,16 @@ fun SettingsScreen(
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold
         )
+
+        // TAREFA 2: Card discreto de último travamento detectado (exibido apenas quando há crash não limpo)
+        AnimatedVisibility(visible = latestCrashReport != null) {
+            latestCrashReport?.let { report ->
+                CrashDiagnosticsCard(
+                    report = report,
+                    onClear = { viewModel.clearCrashDiagnostics(context) }
+                )
+            }
+        }
 
         // Nova Seção: Controles de Gravação e Notificação (3 Opções Configuráveis + SharedPreferences)
         Card(
@@ -155,9 +167,83 @@ fun SettingsScreen(
                     }
                 }
 
-                // Sub-opção de recolhimento quando a Mini Barra estiver ativa
+                // Sub-opções quando a Mini Barra estiver ativa
                 AnimatedVisibility(visible = settings.dexMiniBarMode != DexMiniBarMode.OFF) {
                     Column(modifier = Modifier.padding(top = 12.dp)) {
+                        // Switch: Abrir Pílula junto com o app (Standby)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp)
+                            ) {
+                                Text(
+                                    text = "Abrir Pílula junto com o app",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Exibe a Pílula em modo Pronto (Gravar e Webcam em 1 clique) assim que o DexRecorder abrir.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = settings.autoShowDexMiniBarOnLaunch,
+                                onCheckedChange = { enabled ->
+                                    viewModel.setAutoShowDexMiniBarOnLaunch(context, enabled)
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = CyanAccent,
+                                    checkedTrackColor = CyanAccent.copy(alpha = 0.35f)
+                                ),
+                                modifier = Modifier.testTag("switch_auto_show_mini_bar_launch")
+                            )
+                        }
+
+                        // Switch: Encolher para o canto ao gravar
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp)
+                            ) {
+                                Text(
+                                    text = "Encolher para o canto ao gravar",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Recolhe automaticamente a Pílula para a borda ao iniciar e reexpande para o modo Pronto ao parar.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = settings.autoCollapseDexMiniBarOnRecord,
+                                onCheckedChange = { enabled ->
+                                    viewModel.setAutoCollapseDexMiniBarOnRecord(context, enabled)
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = CyanAccent,
+                                    checkedTrackColor = CyanAccent.copy(alpha = 0.35f)
+                                ),
+                                modifier = Modifier.testTag("switch_auto_collapse_mini_bar_record")
+                            )
+                        }
+
                         Text(
                             text = "Ao tocar em Recolher / Ocultar na Mini Barra",
                             style = MaterialTheme.typography.labelMedium,

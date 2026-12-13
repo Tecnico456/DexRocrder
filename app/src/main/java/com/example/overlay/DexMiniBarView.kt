@@ -41,7 +41,9 @@ class DexMiniBarView(
     private val onHideUntilNotificationTap: () -> Unit,
     initialSizePercent: Int = SettingsPreferences.DEFAULT_MINI_BAR_SIZE_PERCENT,
     initialOpacityPercent: Int = SettingsPreferences.DEFAULT_MINI_BAR_OPACITY_PERCENT,
-    private val metricsProvider: (() -> OverlayDisplaySnapshot)? = null
+    private val metricsProvider: (() -> OverlayDisplaySnapshot)? = null,
+    private val onStartRecording: () -> Unit = {},
+    private val onToggleFacecam: () -> Unit = {}
 ) : FrameLayout(context) {
 
     var collapseBehavior: MiniBarCollapseBehavior = initialCollapseBehavior
@@ -66,6 +68,12 @@ class DexMiniBarView(
         private set
 
     var isPausedState: Boolean = false
+        private set
+
+    var isStandbyMode: Boolean = true
+        private set
+
+    var isFacecamActiveState: Boolean = false
         private set
 
     private var savedExpandedX: Int = 0
@@ -96,8 +104,10 @@ class DexMiniBarView(
 
     val statusDot = View(context)
     val timerText = TextView(context)
+    val btnRecord = ImageButton(context)
     val btnPauseResume = ImageButton(context)
     val btnStop = ImageButton(context)
+    val btnFacecam = ImageButton(context)
     val btnCollapseOrHide = ImageButton(context)
 
     private val edgeStatusDot = View(context)
@@ -121,8 +131,8 @@ class DexMiniBarView(
     }
 
     private fun computeEffectivePillScale(metrics: OverlayDisplaySnapshot, requested: Float): Float {
-        // Largura base estimada da Pílula em 100% (~212dp cobrindo padding, ponto, cronômetro, 3 botões e borda)
-        val estimatedNaturalWidthPx = metrics.scaledDp(212, requested)
+        // Largura base estimada da Pílula em 100% (~256dp cobrindo padding, ponto, cronômetro, 4 botões e borda)
+        val estimatedNaturalWidthPx = metrics.scaledDp(256, requested)
         val maxAllowedPx = metrics.maxAllowedWidthPx
         return if (estimatedNaturalWidthPx > maxAllowedPx) {
             (requested * (maxAllowedPx.toFloat() / estimatedNaturalWidthPx.toFloat())).coerceAtLeast(0.55f)
@@ -136,7 +146,7 @@ class DexMiniBarView(
         val effScale = computeEffectivePillScale(metrics, requestedPillScale)
         val screenW = metrics.widthPixels
         val screenH = metrics.heightPixels
-        val estimatedBarWidth = metrics.scaledDp(212, effScale).coerceAtMost(metrics.maxAllowedWidthPx)
+        val estimatedBarWidth = metrics.scaledDp(256, effScale).coerceAtMost(metrics.maxAllowedWidthPx)
         val estimatedBarHeight = metrics.scaledDp(46, effScale)
 
         val saved = SettingsPreferences.loadDexMiniBarPosition(context)
@@ -156,15 +166,24 @@ class DexMiniBarView(
         pillContainer.gravity = Gravity.CENTER_VERTICAL
         pillContainer.elevation = currentMetrics().dpToPx(8).toFloat()
 
-        statusDot.background = makeCircleDrawable(0xFFFF3B30.toInt())
+        statusDot.background = makeCircleDrawable(0xFF00E676.toInt())
         pillContainer.addView(statusDot)
 
-        timerText.text = "00:00"
+        timerText.text = "PRONTO"
         timerText.setTextColor(Color.WHITE)
         timerText.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         timerText.fontFeatureSettings = "tnum"
-        timerText.contentDescription = "Tempo de gravação"
+        timerText.contentDescription = "Status e tempo de gravação"
         pillContainer.addView(timerText)
+
+        btnRecord.setImageResource(R.drawable.ic_notif_record_dot)
+        btnRecord.setColorFilter(Color.WHITE)
+        btnRecord.scaleType = ImageView.ScaleType.FIT_CENTER
+        btnRecord.contentDescription = "Iniciar Gravação"
+        btnRecord.setOnClickListener {
+            onStartRecording()
+        }
+        pillContainer.addView(btnRecord)
 
         btnPauseResume.setImageResource(R.drawable.ic_notif_pause)
         btnPauseResume.setColorFilter(Color.WHITE)
@@ -184,7 +203,16 @@ class DexMiniBarView(
         }
         pillContainer.addView(btnStop)
 
-        btnCollapseOrHide.setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+        btnFacecam.setImageResource(R.drawable.ic_notif_facecam)
+        btnFacecam.setColorFilter(Color.WHITE)
+        btnFacecam.scaleType = ImageView.ScaleType.FIT_CENTER
+        btnFacecam.contentDescription = "Ligar ou desligar Webcam Flutuante"
+        btnFacecam.setOnClickListener {
+            onToggleFacecam()
+        }
+        pillContainer.addView(btnFacecam)
+
+        updateCollapseButtonIcon()
         btnCollapseOrHide.setColorFilter(0xCCCFD8DC.toInt())
         btnCollapseOrHide.scaleType = ImageView.ScaleType.FIT_CENTER
         btnCollapseOrHide.contentDescription = collapseButtonContentDescription()
@@ -265,6 +293,13 @@ class DexMiniBarView(
         val actionSize = metrics.scaledDp(32, s)
         val actionPad = metrics.scaledDp(7, s)
         val actionGap = metrics.scaledDp(6, s)
+
+        btnRecord.background = makeCircleDrawable(0xFFE50914.toInt())
+        btnRecord.layoutParams = LinearLayout.LayoutParams(actionSize, actionSize).apply {
+            marginEnd = actionGap
+        }
+        btnRecord.setPadding(actionPad, actionPad, actionPad, actionPad)
+
         btnPauseResume.background = makeCircleDrawable(0xFF283040.toInt())
         btnPauseResume.layoutParams = LinearLayout.LayoutParams(actionSize, actionSize).apply {
             marginEnd = actionGap
@@ -277,8 +312,14 @@ class DexMiniBarView(
         }
         btnStop.setPadding(actionPad, actionPad, actionPad, actionPad)
 
+        btnFacecam.layoutParams = LinearLayout.LayoutParams(actionSize, actionSize).apply {
+            marginEnd = actionGap
+        }
+        btnFacecam.setPadding(actionPad, actionPad, actionPad, actionPad)
+        applyFacecamButtonStyle()
+
         val collapseSize = metrics.scaledDp(28, s)
-        val collapsePad = metrics.scaledDp(7, s)
+        val collapsePad = metrics.scaledDp(6, s)
         btnCollapseOrHide.background = makeCircleDrawable(0x24FFFFFF)
         btnCollapseOrHide.layoutParams = LinearLayout.LayoutParams(collapseSize, collapseSize)
         btnCollapseOrHide.setPadding(collapsePad, collapsePad, collapsePad, collapsePad)
@@ -345,8 +386,39 @@ class DexMiniBarView(
         }
     }
 
+    private fun updateCollapseButtonIcon() {
+        when (collapseBehavior) {
+            MiniBarCollapseBehavior.COLLAPSE_TO_EDGE_TAB ->
+                btnCollapseOrHide.setImageResource(R.drawable.ic_collapse_edge)
+            MiniBarCollapseBehavior.HIDE_UNTIL_NOTIFICATION_TAP ->
+                btnCollapseOrHide.setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+        }
+    }
+
+    private fun applyFacecamButtonStyle() {
+        if (isFacecamActiveState) {
+            btnFacecam.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xFF00D4FF.toInt())
+                setStroke(currentMetrics().dpToPx(1).coerceAtLeast(1), 0xFFFFFFFF.toInt())
+            }
+            btnFacecam.setColorFilter(0xFF0B0D12.toInt())
+            btnFacecam.contentDescription = "Desligar Webcam Flutuante (ativa)"
+        } else {
+            btnFacecam.background = makeCircleDrawable(0xFF283040.toInt())
+            btnFacecam.setColorFilter(Color.WHITE)
+            btnFacecam.contentDescription = "Ligar Webcam Flutuante"
+        }
+    }
+
+    fun updateFacecamState(active: Boolean) {
+        isFacecamActiveState = active
+        applyFacecamButtonStyle()
+    }
+
     fun updateCollapseBehavior(behavior: MiniBarCollapseBehavior) {
         collapseBehavior = behavior
+        updateCollapseButtonIcon()
         btnCollapseOrHide.contentDescription = collapseButtonContentDescription()
     }
 
@@ -354,6 +426,14 @@ class DexMiniBarView(
         when (collapseBehavior) {
             MiniBarCollapseBehavior.COLLAPSE_TO_EDGE_TAB -> collapseToEdgeTab()
             MiniBarCollapseBehavior.HIDE_UNTIL_NOTIFICATION_TAP -> onHideUntilNotificationTap()
+        }
+    }
+
+    fun toggleCollapseEdgeTab() {
+        if (isCollapsedToEdgeTab) {
+            expandFromEdgeTab()
+        } else {
+            collapseToEdgeTab()
         }
     }
 
@@ -367,7 +447,7 @@ class DexMiniBarView(
         val barWidth = if (pillContainer.width > 0) {
             pillContainer.width
         } else {
-            metrics.scaledDp(212, effectivePillScale).coerceAtMost(metrics.maxAllowedWidthPx)
+            metrics.scaledDp(256, effectivePillScale).coerceAtMost(metrics.maxAllowedWidthPx)
         }
         val centerX = savedExpandedX + (barWidth / 2)
         collapsedOnRightEdge = centerX >= (screenW / 2)
@@ -410,7 +490,7 @@ class DexMiniBarView(
             val estWidth = if (pillContainer.width > 0) {
                 pillContainer.width.coerceAtMost(screenW)
             } else {
-                metrics.scaledDp(212, effectivePillScale).coerceAtMost(metrics.maxAllowedWidthPx)
+                metrics.scaledDp(256, effectivePillScale).coerceAtMost(metrics.maxAllowedWidthPx)
             }
             val estHeight = if (pillContainer.height > 0) {
                 pillContainer.height.coerceAtMost(screenH)
@@ -427,24 +507,41 @@ class DexMiniBarView(
     fun updateRecordingState(status: RecordingStatus) {
         when (status) {
             is RecordingStatus.Recording -> {
+                isStandbyMode = false
                 isPausedState = false
                 statusDot.background = makeCircleDrawable(0xFFFF3B30.toInt())
                 edgeStatusDot.background = makeCircleDrawable(0xFFFF3B30.toInt())
                 timerText.text = ScreenRecordingService.formatDurationStatic(status.durationMs)
+                btnRecord.visibility = View.GONE
+                btnPauseResume.visibility = View.VISIBLE
+                btnStop.visibility = View.VISIBLE
+                btnFacecam.visibility = View.VISIBLE
                 btnPauseResume.setImageResource(R.drawable.ic_notif_pause)
                 btnPauseResume.contentDescription = "Pausar Gravação"
             }
             is RecordingStatus.Paused -> {
+                isStandbyMode = false
                 isPausedState = true
                 statusDot.background = makeCircleDrawable(0xFFFFC400.toInt())
                 edgeStatusDot.background = makeCircleDrawable(0xFFFFC400.toInt())
                 timerText.text = ScreenRecordingService.formatDurationStatic(status.durationMs)
+                btnRecord.visibility = View.GONE
+                btnPauseResume.visibility = View.VISIBLE
+                btnStop.visibility = View.VISIBLE
+                btnFacecam.visibility = View.VISIBLE
                 btnPauseResume.setImageResource(R.drawable.ic_notif_play)
                 btnPauseResume.contentDescription = "Continuar Gravação"
             }
             else -> {
+                isStandbyMode = true
                 isPausedState = false
-                timerText.text = "00:00"
+                statusDot.background = makeCircleDrawable(0xFF00E676.toInt())
+                edgeStatusDot.background = makeCircleDrawable(0xFF00E676.toInt())
+                timerText.text = "PRONTO"
+                btnRecord.visibility = View.VISIBLE
+                btnPauseResume.visibility = View.GONE
+                btnStop.visibility = View.GONE
+                btnFacecam.visibility = View.VISIBLE
             }
         }
     }

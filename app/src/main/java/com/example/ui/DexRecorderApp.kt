@@ -9,6 +9,8 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Videocam
@@ -56,6 +60,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -64,6 +69,7 @@ import com.example.model.AudioCaptureMode
 import com.example.model.RecordingStatus
 import com.example.model.createConfiguredScreenCaptureIntent
 import com.example.service.ScreenRecordingService
+import com.example.ui.components.HelpSideSheet
 import com.example.ui.screens.RecordDashboardScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TrashScreen
@@ -85,6 +91,7 @@ fun DexRecorderApp(
     var selectedTab by remember { mutableIntStateOf(0) }
     val recordingStatus by viewModel.recordingStatus.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val isHelpSheetOpen by viewModel.isHelpSheetOpen.collectAsStateWithLifecycle()
 
     // Screen capture launcher for MediaProjection
     val screenCaptureLauncher = rememberLauncherForActivityResult(
@@ -194,7 +201,7 @@ fun DexRecorderApp(
                         // Samsung DeX status pill
                         Row(
                             modifier = Modifier
-                                .padding(end = 16.dp)
+                                .padding(end = 8.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(MaterialTheme.colorScheme.surfaceVariant)
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -211,6 +218,41 @@ fun DexRecorderApp(
                                 text = if (isWideScreen) "DeX Desktop Mode" else "DeX Pronto",
                                 color = CyanAccent,
                                 style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        // Botão Ajuda (abre painel lateral direito com atalhos e dicas DeX)
+                        Row(
+                            modifier = Modifier
+                                .padding(end = 12.dp)
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (isHelpSheetOpen) CyanAccent.copy(alpha = 0.22f)
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isHelpSheetOpen) CyanAccent else Color.White.copy(alpha = 0.12f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable { viewModel.toggleHelpSheet() }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .testTag("btn_open_help_sheet"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.HelpOutline,
+                                contentDescription = "Abrir Ajuda e Atalhos",
+                                tint = if (isHelpSheetOpen) CyanAccent else Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Ajuda",
+                                color = if (isHelpSheetOpen) CyanAccent else Color.White,
+                                style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -343,5 +385,11 @@ fun DexRecorderApp(
                 }
             }
         }
+
+        // Painel lateral direito "Ajuda & Atalhos DeX" (preserva a NavigationRail à esquerda)
+        HelpSideSheet(
+            visible = isHelpSheetOpen,
+            onDismiss = { viewModel.setHelpSheetOpen(false) }
+        )
     }
 }

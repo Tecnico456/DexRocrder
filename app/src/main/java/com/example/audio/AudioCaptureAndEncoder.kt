@@ -19,6 +19,7 @@ import android.util.Log
 import android.widget.Toast
 import com.example.model.AudioCaptureMode
 import com.example.video.MediaMuxerManager
+import com.example.video.RecordingPauseSyncCoordinator
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -35,6 +36,9 @@ import kotlin.math.abs
  *   Noise Gate no microfone para silenciar ruído de pré-amplificador e envio estrito de bytesRead.
  * - TAREFA 3 (Qualidade de Estúdio): Bitrate AAC elevado para 192 kbps (192_000 bps) e buffer de
  *   captura dimensionado com maxOf(minBufferSize * 4, 16384) para evitar underruns em 2K/4K 60-120fps.
+ * - Sincronização de Pausa/Retomada: compartilha RecordingPauseSyncCoordinator com o vídeo para
+ *   descartar PCM durante a pausa sem liberar o AudioRecord, descartar pacotes AAC residuais,
+ *   reancorar PTS no keyframe pós-retomada e aplicar fade-in linear de 15ms.
  */
 class AudioCaptureAndEncoder(
     private val context: Context,
@@ -42,7 +46,10 @@ class AudioCaptureAndEncoder(
     private val audioMode: AudioCaptureMode,
     private val muxerManager: MediaMuxerManager,
     private val internalVolume: Float = 1.0f,
-    private val micVolume: Float = 1.0f
+    private val micVolume: Float = 1.0f,
+    private val syncCoordinator: RecordingPauseSyncCoordinator = RecordingPauseSyncCoordinator(
+        sampleRate = SAMPLE_RATE
+    )
 ) {
     companion object {
         private const val TAG = "AudioCaptureAndEncoder"
@@ -141,13 +148,19 @@ class AudioCaptureAndEncoder(
     private val bufferInfo = MediaCodec.BufferInfo()
 
     private val isRecording = AtomicBoolean(false)
-    private val isPaused = AtomicBoolean(false)
+    private val liveMicMuted = AtomicBoolean(false)
 
     private var captureThread: Thread? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Cálculo estritamente linear do PTS de áudio
-    private var totalAudioBytesRead = 0L
+    fun supportsLiveMicMute(): Boolean =
+        audioMode == AudioCaptureMode.MIXED_INTERNAL_MIC || audioMode == AudioCaptureMode.MIC_ONLY
+
+    fun setMicMuted(muted: Boolean) {
+        liveMicMuted.set(muted)
+    }
+
+    fun isMicMuted(): Boolean = liveMicMuted.get()
 
     /**
      * Inicializa o codificador MediaCodec AAC com os parâmetros exatos (48.000 Hz, Estéreo, 192 kbps).
@@ -281,12 +294,10 @@ class AudioCaptureAndEncoder(
                 val silence = ByteArray(CHUNK_SIZE_BYTES)
                 inputBuffer?.put(silence)
 
-                val audioPtsUs = (totalAudioBytesRead * 1_000_000L) / (SAMPLE_RATE * CHANNEL_COUNT * 2L)
-                totalAudioBytesRead += silence.size
-
-                codec.queueInputBuffer(inputIndex, 0, silence.size, audioPtsUs, 0)
+                codec.queueInputBuffer(inputIndex, 0, silence.size, 0L, 0)
             }
-            drainOutput(endOfStream = false)
+            // Registra INFO_OUTPUT_FORMAT_CHANGED no MediaMuxer e descarta o payload dummy de silêncio
+            drainOutput(endOfStream = false, discardOutputs = true)
         } catch (e: Exception) {
             Log.w(TAG, "Aviso ao enviar prime buffer para o codec de áudio", e)
         }
@@ -294,8 +305,6 @@ class AudioCaptureAndEncoder(
 
     fun start() {
         if (audioMode == AudioCaptureMode.MUTE) return
-
-        totalAudioBytesRead = 0L
 
         try {
             if (internalAudioRecord?.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
@@ -314,7 +323,6 @@ class AudioCaptureAndEncoder(
         }
 
         isRecording.set(true)
-        isPaused.set(false)
 
         captureThread = Thread({
             try {
@@ -342,6 +350,8 @@ class AudioCaptureAndEncoder(
         val shortBufferInternal = ShortArray(CHUNK_SIZE_SHORTS)
         val shortBufferMic = ShortArray(CHUNK_SIZE_SHORTS)
         val mixedShorts = ShortArray(CHUNK_SIZE_SHORTS)
+        // Buffer dedicado para drenagem/descarte contínuo durante pausa e barreira de keyframe pós-retomada
+        val discardShortBuffer = ShortArray(CHUNK_SIZE_SHORTS)
 
         // Variáveis de controle para detecção de áudio bloqueado nos primeiros 5 segundos
         var activeCheckDurationMs = 0L
@@ -349,16 +359,52 @@ class AudioCaptureAndEncoder(
         var allZeroInFirst5Seconds = true
         var hasReadAnyInternalBuffer = false
         var silenceCheckCompleted = false
+        var wasPausedOrBlocked = false
 
-        while (isRecording.get() && !Thread.currentThread().isInterrupted) {
-            if (isPaused.get()) {
-                try {
-                    Thread.sleep(20)
-                } catch (_: InterruptedException) {
-                    break
+        while (isRecording.get() && !syncCoordinator.isStopping && !Thread.currentThread().isInterrupted) {
+            if (!syncCoordinator.isAudioCaptureWritable) {
+                if (!wasPausedOrBlocked) {
+                    wasPausedOrBlocked = true
+                    // Limpa buffers residuais do Mixer PCM no início da pausa
+                    shortBufferInternal.fill(0)
+                    shortBufferMic.fill(0)
+                    mixedShorts.fill(0)
                 }
+
+                // Continua lendo e DESCARTANDO PCM dos AudioRecords (sem stop()/release()) para não quebrar
+                // AudioPlaybackCapture na One UI / Android 14–16 nem acumular áudio antigo no ring buffer.
+                val drainedAnyPcm = drainAndDiscardAudioRecordsNonBlocking(
+                    internalRecord = internalRecord,
+                    micRecord = micRecord,
+                    discardBuffer = discardShortBuffer
+                )
+                // Drena e descarta pacotes AAC residuais que já estavam no encoder sem gravar no MediaMuxer
+                drainOutput(endOfStream = false, discardOutputs = true)
+
                 lastCheckTimestampMs = System.currentTimeMillis()
+                if (!drainedAnyPcm) {
+                    try {
+                        Thread.sleep(10)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
                 continue
+            }
+
+            if (wasPausedOrBlocked) {
+                // Antes de iniciar o novo segmento pós-retomada, descarta qualquer PCM/AAC residual
+                wasPausedOrBlocked = false
+                shortBufferInternal.fill(0)
+                shortBufferMic.fill(0)
+                mixedShorts.fill(0)
+                drainAndDiscardAudioRecordsNonBlocking(
+                    internalRecord = internalRecord,
+                    micRecord = micRecord,
+                    discardBuffer = discardShortBuffer
+                )
+                drainOutput(endOfStream = false, discardOutputs = true)
+                lastCheckTimestampMs = System.currentTimeMillis()
             }
 
             when (audioMode) {
@@ -401,7 +447,15 @@ class AudioCaptureAndEncoder(
                                 AudioRecord.READ_BLOCKING
                             )
 
-                            if (bytesRead > 0) {
+                            val alignedBytes = if (bytesRead > 0) (bytesRead / BYTES_PER_FRAME) * BYTES_PER_FRAME else 0
+                            val stereoFrames = alignedBytes / BYTES_PER_FRAME
+                            val audioToken = if (stereoFrames > 0) {
+                                syncCoordinator.prepareAudioInputChunk(stereoFrames)
+                            } else {
+                                null
+                            }
+
+                            if (alignedBytes > 0 && audioToken != null) {
                                 // Detector de Áudio Bloqueado pelo Jogo nos primeiros 5 segundos
                                 if (!silenceCheckCompleted) {
                                     val now = System.currentTimeMillis()
@@ -409,7 +463,7 @@ class AudioCaptureAndEncoder(
                                     lastCheckTimestampMs = now
                                     hasReadAnyInternalBuffer = true
 
-                                    if (allZeroInFirst5Seconds && !isDirectBufferAllZeros(inputBuffer, bytesRead)) {
+                                    if (allZeroInFirst5Seconds && !isDirectBufferAllZeros(inputBuffer, alignedBytes)) {
                                         allZeroInFirst5Seconds = false
                                         silenceCheckCompleted = true
                                     }
@@ -424,15 +478,29 @@ class AudioCaptureAndEncoder(
                                 }
 
                                 // Se o volume interno estiver abaixo de 100%, aplica ganho respeitando ByteOrder.LITTLE_ENDIAN;
-                                // em 100% (1.0f), não toca nos bytes do ByteBuffer nativo.
+                                // em 100% (1.0f), não toca nos bytes do ByteBuffer nativo (exceto durante fade-in de 15ms na retomada).
                                 if (internalVolume < 0.999f) {
-                                    applyVolumeToDirectBuffer(inputBuffer, bytesRead, internalVolume)
+                                    applyVolumeToDirectBuffer(inputBuffer, alignedBytes, internalVolume)
+                                }
+                                audioToken.fadeInSlice?.let { fade ->
+                                    RecordingPauseSyncCoordinator.applyStereoFadeInToDirectBuffer(
+                                        buffer = inputBuffer,
+                                        bytesRead = alignedBytes,
+                                        startFadeFrameIndex = fade.startFrameIndex,
+                                        totalFadeFrames = fade.totalFadeFrames,
+                                        channelCount = CHANNEL_COUNT
+                                    )
                                 }
 
-                                val presentationTimeUs = (totalAudioBytesRead * 1_000_000L) / (48000L * 2 * 2)
-                                totalAudioBytesRead += bytesRead
-                                codec.queueInputBuffer(inputBufferIndex, 0, bytesRead, presentationTimeUs, 0)
+                                codec.queueInputBuffer(
+                                    inputBufferIndex,
+                                    0,
+                                    alignedBytes,
+                                    audioToken.presentationTimeUs,
+                                    0
+                                )
                             } else {
+                                // Pausa acionada durante a leitura ou leitura vazia: devolve buffer vazio sem enfileirar áudio
                                 codec.queueInputBuffer(inputBufferIndex, 0, 0, 0, 0)
                             }
                         } else {
@@ -440,7 +508,7 @@ class AudioCaptureAndEncoder(
                         }
                     }
 
-                    drainOutput(endOfStream = false)
+                    drainOutput(endOfStream = false, discardOutputs = !syncCoordinator.isAudioCaptureWritable)
                 }
 
                 AudioCaptureMode.MIC_ONLY -> {
@@ -465,26 +533,37 @@ class AudioCaptureAndEncoder(
                     val shortsRead = record.read(shortBufferMic, 0, shortBufferMic.size, AudioRecord.READ_BLOCKING)
                     if (shortsRead <= 0) {
                         Log.e("DexRecorderAudio", "Falha na leitura do Mic AudioRecord. Código: $shortsRead")
-                        drainOutput(endOfStream = false)
+                        drainOutput(endOfStream = false, discardOutputs = !syncCoordinator.isAudioCaptureWritable)
                         try { Thread.sleep(10) } catch (_: InterruptedException) { break }
                         continue
                     }
 
+                    if (!syncCoordinator.isAudioCaptureWritable) {
+                        shortBufferMic.fill(0)
+                        mixedShorts.fill(0)
+                        drainOutput(endOfStream = false, discardOutputs = true)
+                        continue
+                    }
+
                     val alignedShorts = (shortsRead / CHANNEL_COUNT) * CHANNEL_COUNT
-                    for (i in 0 until alignedShorts) {
-                        val rawSample = shortBufferMic[i].toInt()
-                        val gated = if (abs(rawSample) < NOISE_GATE_THRESHOLD) {
-                            0
-                        } else {
-                            (rawSample * micVolume).toInt()
-                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    if (liveMicMuted.get()) {
+                        mixedShorts.fill(0, 0, alignedShorts)
+                    } else {
+                        for (i in 0 until alignedShorts) {
+                            val rawSample = shortBufferMic[i].toInt()
+                            val gated = if (abs(rawSample) < NOISE_GATE_THRESHOLD) {
+                                0
+                            } else {
+                                (rawSample * micVolume).toInt()
+                                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                            }
+                            mixedShorts[i] = gated.toShort()
                         }
-                        mixedShorts[i] = gated.toShort()
                     }
 
                     if (alignedShorts > 0) {
                         feedCodecShortBufferLittleEndian(mixedShorts, alignedShorts)
-                        drainOutput(endOfStream = false)
+                        drainOutput(endOfStream = false, discardOutputs = !syncCoordinator.isAudioCaptureWritable)
                     }
                 }
 
@@ -519,8 +598,16 @@ class AudioCaptureAndEncoder(
 
                     if (intShortsRead <= 0 && micShortsRead <= 0) {
                         Log.e("DexRecorderAudio", "Falha na leitura de ambos AudioRecords. int=$intShortsRead, mic=$micShortsRead")
-                        drainOutput(endOfStream = false)
+                        drainOutput(endOfStream = false, discardOutputs = !syncCoordinator.isAudioCaptureWritable)
                         try { Thread.sleep(10) } catch (_: InterruptedException) { break }
+                        continue
+                    }
+
+                    if (!syncCoordinator.isAudioCaptureWritable) {
+                        shortBufferInternal.fill(0)
+                        shortBufferMic.fill(0)
+                        mixedShorts.fill(0)
+                        drainOutput(endOfStream = false, discardOutputs = true)
                         continue
                     }
 
@@ -532,20 +619,21 @@ class AudioCaptureAndEncoder(
                     val alignedSamplesCount = (rawSamplesCount / CHANNEL_COUNT) * CHANNEL_COUNT
 
                     if (alignedSamplesCount > 0) {
+                        val effectiveMicVol = if (liveMicMuted.get()) 0f else micVolume
                         mixPcmShortBuffers(
                             internalBuffer = shortBufferInternal,
                             internalShortsRead = if (intShortsRead > 0) intShortsRead else 0,
                             internalVol = internalVolume,
                             micBuffer = shortBufferMic,
                             micShortsRead = if (micShortsRead > 0) micShortsRead else 0,
-                            micVol = micVolume,
+                            micVol = effectiveMicVol,
                             outputShorts = mixedShorts,
                             sampleCount = alignedSamplesCount
                         )
 
                         // Escreve no MediaCodec usando ByteOrder.LITTLE_ENDIAN explícito e apenas as amostras lidas
                         feedCodecShortBufferLittleEndian(mixedShorts, alignedSamplesCount)
-                        drainOutput(endOfStream = false)
+                        drainOutput(endOfStream = false, discardOutputs = !syncCoordinator.isAudioCaptureWritable)
                     }
                 }
 
@@ -554,6 +642,47 @@ class AudioCaptureAndEncoder(
         }
 
         Log.d(TAG, "Loop de áudio encerrado.")
+    }
+
+    /**
+     * Lê e descarta de forma não-bloqueante todo o PCM acumulado nos AudioRecords durante a pausa
+     * ou barreira de keyframe, sem chamar stop()/release() e mantendo a sessão de AudioPlaybackCapture viva.
+     */
+    private fun drainAndDiscardAudioRecordsNonBlocking(
+        internalRecord: AudioRecord?,
+        micRecord: AudioRecord?,
+        discardBuffer: ShortArray
+    ): Boolean {
+        var drainedAny = false
+        val maxDrainPasses = 4
+
+        if (internalRecord != null && internalRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+            for (pass in 0 until maxDrainPasses) {
+                val read = runCatching {
+                    internalRecord.read(discardBuffer, 0, discardBuffer.size, AudioRecord.READ_NON_BLOCKING)
+                }.getOrDefault(0)
+                if (read > 0) {
+                    drainedAny = true
+                } else {
+                    break
+                }
+            }
+        }
+
+        if (micRecord != null && micRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+            for (pass in 0 until maxDrainPasses) {
+                val read = runCatching {
+                    micRecord.read(discardBuffer, 0, discardBuffer.size, AudioRecord.READ_NON_BLOCKING)
+                }.getOrDefault(0)
+                if (read > 0) {
+                    drainedAny = true
+                } else {
+                    break
+                }
+            }
+        }
+
+        return drainedAny
     }
 
     /**
@@ -571,7 +700,7 @@ class AudioCaptureAndEncoder(
 
     /**
      * TAREFA 2: Alimenta o inputBuffer do MediaCodec a partir de um ShortArray garantindo
-     * estritamente ByteOrder.LITTLE_ENDIAN e enfileirando apenas os bytes válidos (shortCount * 2).
+     * estritamente ByteOrder.LITTLE_ENDIAN, fade-in de 15ms na retomada e PTS reancorado.
      */
     private fun feedCodecShortBufferLittleEndian(shorts: ShortArray, shortCount: Int) {
         val codec = audioCodec ?: return
@@ -580,18 +709,41 @@ class AudioCaptureAndEncoder(
             if (inputBufferIndex >= 0) {
                 val inputBuffer = codec.getInputBuffer(inputBufferIndex)
                 if (inputBuffer != null) {
-                    inputBuffer.clear()
-                    inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
+                    val maxShorts = (minOf(shortCount, inputBuffer.capacity() / 2) / CHANNEL_COUNT) * CHANNEL_COUNT
+                    val stereoFrames = maxShorts / CHANNEL_COUNT
+                    val audioToken = if (stereoFrames > 0) {
+                        syncCoordinator.prepareAudioInputChunk(stereoFrames)
+                    } else {
+                        null
+                    }
 
-                    val maxShorts = minOf(shortCount, inputBuffer.capacity() / 2)
-                    val shortBuffer = inputBuffer.asShortBuffer()
-                    shortBuffer.put(shorts, 0, maxShorts)
+                    if (maxShorts > 0 && audioToken != null) {
+                        audioToken.fadeInSlice?.let { fade ->
+                            RecordingPauseSyncCoordinator.applyStereoFadeInToShorts(
+                                shorts = shorts,
+                                shortCount = maxShorts,
+                                startFadeFrameIndex = fade.startFrameIndex,
+                                totalFadeFrames = fade.totalFadeFrames,
+                                channelCount = CHANNEL_COUNT
+                            )
+                        }
 
-                    val bytesWritten = maxShorts * 2
-                    val presentationTimeUs = (totalAudioBytesRead * 1_000_000L) / (48000L * 2 * 2)
-                    totalAudioBytesRead += bytesWritten
+                        inputBuffer.clear()
+                        inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
+                        val shortBuffer = inputBuffer.asShortBuffer()
+                        shortBuffer.put(shorts, 0, maxShorts)
 
-                    codec.queueInputBuffer(inputBufferIndex, 0, bytesWritten, presentationTimeUs, 0)
+                        val bytesWritten = maxShorts * 2
+                        codec.queueInputBuffer(
+                            inputBufferIndex,
+                            0,
+                            bytesWritten,
+                            audioToken.presentationTimeUs,
+                            0
+                        )
+                    } else {
+                        codec.queueInputBuffer(inputBufferIndex, 0, 0, 0, 0)
+                    }
                 } else {
                     codec.queueInputBuffer(inputBufferIndex, 0, 0, 0, 0)
                 }
@@ -618,15 +770,22 @@ class AudioCaptureAndEncoder(
     }
 
     /**
-     * Drenar Saída (Output Buffer) do MediaCodec AAC para o MediaMuxer
+     * Drenar Saída (Output Buffer) do MediaCodec AAC para o MediaMuxer.
+     * Em pausa, na barreira IDR ou ao encerrar diretamente em pausa (`discardOutputs == true`),
+     * drena e descarta os pacotes sem gravar nada no MediaMuxer (preservando INFO_OUTPUT_FORMAT_CHANGED).
      */
-    private fun drainOutput(endOfStream: Boolean) {
+    private fun drainOutput(
+        endOfStream: Boolean,
+        discardOutputs: Boolean = false,
+        allowDuringStopEos: Boolean = false
+    ) {
         val codec = audioCodec ?: return
         var tryAgainCount = 0
         val maxTryAgain = if (endOfStream) 8 else 1
+        val timeoutUs = if (discardOutputs && !endOfStream) 0L else 10_000L
         while (true) {
             val outputIndex = try {
-                codec.dequeueOutputBuffer(bufferInfo, 10_000L)
+                codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
             } catch (e: Exception) {
                 Log.w(TAG, "Exceção ao obter buffer de saída do codec de áudio", e)
                 break
@@ -648,12 +807,20 @@ class AudioCaptureAndEncoder(
                     val outputBuffer = codec.getOutputBuffer(outputIndex)
                     if (outputBuffer != null && bufferInfo.size > 0) {
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                            outputBuffer.position(bufferInfo.offset)
-                            outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
+                            val acceptedPtsUs = syncCoordinator.acceptAudioOutputForMuxer(
+                                codecOutputPtsUs = bufferInfo.presentationTimeUs,
+                                discardOutputs = discardOutputs,
+                                allowDuringStopEos = allowDuringStopEos
+                            )
+                            if (acceptedPtsUs != null) {
+                                bufferInfo.presentationTimeUs = acceptedPtsUs
+                                outputBuffer.position(bufferInfo.offset)
+                                outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
 
-                            synchronized(muxerManager.muxerLock) {
-                                if (muxerManager.isMuxerStarted && audioTrackIndex >= 0) {
-                                    muxerManager.writeSampleData(audioTrackIndex, outputBuffer, bufferInfo)
+                                synchronized(muxerManager.muxerLock) {
+                                    if (muxerManager.isMuxerStarted && audioTrackIndex >= 0) {
+                                        muxerManager.writeSampleData(audioTrackIndex, outputBuffer, bufferInfo)
+                                    }
                                 }
                             }
                         }
@@ -670,19 +837,23 @@ class AudioCaptureAndEncoder(
     }
 
     fun pause() {
-        isPaused.set(true)
+        syncCoordinator.pause()
     }
 
     fun resume() {
-        isPaused.set(false)
+        syncCoordinator.resume()
     }
 
     /**
      * Envia o sinal de final de fluxo (BUFFER_FLAG_END_OF_STREAM) para a entrada do codec de áudio
      * para que todos os pacotes pendentes sejam descarregados no MediaMuxer antes de mediaMuxer.stop().
+     * Cuidado #1: Se a gravação for encerrada diretamente em pausa/barreira IDR, sai imediatamente sem
+     * bloquear e descarta qualquer áudio residual no EOS.
      */
     fun stop() {
         if (!isRecording.getAndSet(false)) return
+        syncCoordinator.markStopping()
+        val discardResidualOnStop = syncCoordinator.wasStoppedWhilePausedOrBlocked
 
         try {
             captureThread?.interrupt()
@@ -708,25 +879,34 @@ class AudioCaptureAndEncoder(
         val codec = audioCodec
         if (codec != null) {
             try {
-                var eosQueued = false
-                val inputIndex = codec.dequeueInputBuffer(10_000L)
-                if (inputIndex >= 0) {
-                    val audioPtsUs = (totalAudioBytesRead * 1_000_000L) / (SAMPLE_RATE * CHANNEL_COUNT * 2L)
-                    codec.queueInputBuffer(
-                        inputIndex,
-                        0,
-                        0,
-                        audioPtsUs,
-                        MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                    )
-                    eosQueued = true
-                }
+                if (discardResidualOnStop) {
+                    // Encerrado diretamente durante pausa/barreira IDR: descarta residuais sem gravar no muxer
+                    drainOutput(endOfStream = false, discardOutputs = true, allowDuringStopEos = false)
+                } else {
+                    var eosQueued = false
+                    val inputIndex = codec.dequeueInputBuffer(10_000L)
+                    if (inputIndex >= 0) {
+                        val audioPtsUs = syncCoordinator.nextAudioEosPtsUs()
+                        codec.queueInputBuffer(
+                            inputIndex,
+                            0,
+                            0,
+                            audioPtsUs,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                        )
+                        eosQueued = true
+                    }
 
-                drainOutput(endOfStream = eosQueued)
+                    drainOutput(
+                        endOfStream = eosQueued,
+                        discardOutputs = false,
+                        allowDuringStopEos = true
+                    )
+                }
 
                 codec.stop()
                 codec.release()
-                Log.d(TAG, "Codificador de áudio finalizado com EOS e liberado.")
+                Log.d(TAG, "Codificador de áudio finalizado com EOS (discardResidual=$discardResidualOnStop) e liberado.")
             } catch (e: Exception) {
                 Log.e(TAG, "Erro ao encerrar MediaCodec de áudio", e)
             } finally {

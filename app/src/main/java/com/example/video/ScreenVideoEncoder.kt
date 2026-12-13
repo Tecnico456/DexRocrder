@@ -27,7 +27,10 @@ class ScreenVideoEncoder(
     private val fps: Int,
     private val bitrate: Int,
     private val useHevc: Boolean,
-    private val muxerManager: MediaMuxerManager
+    private val muxerManager: MediaMuxerManager,
+    private val syncCoordinator: RecordingPauseSyncCoordinator = RecordingPauseSyncCoordinator(
+        targetFps = fps
+    )
 ) {
     companion object {
         private const val TAG = "ScreenVideoEncoder"
@@ -97,12 +100,8 @@ class ScreenVideoEncoder(
     private var encodingJob: Job? = null
     @Volatile
     private var isRunning = false
-    @Volatile
-    private var isPaused = false
 
     private val bufferInfo = MediaCodec.BufferInfo()
-    private var firstVideoPtsUs: Long = -1L
-    private var lastVideoPtsUs: Long = -1L
 
     fun prepare() {
         val videoCodec = MediaCodec.createEncoderByType(mimeType)
@@ -218,14 +217,17 @@ class ScreenVideoEncoder(
             videoCodec.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
 
+        actualWidth = targetWidth
+        actualHeight = targetHeight
+        actualFps = selectedFps
+        actualBitrate = targetBitrate
+        syncCoordinator.updateTargetFps(selectedFps)
+
         val surface = videoCodec.createInputSurface()
         videoCodec.start()
 
         // TAREFA 1: Requisitar Keyframe Imediato no Início da Gravação
-        val syncBundle = Bundle().apply {
-            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-        }
-        videoCodec.setParameters(syncBundle)
+        requestSyncFrame(videoCodec)
 
         mediaCodec = videoCodec
         inputSurface = surface
@@ -259,20 +261,23 @@ class ScreenVideoEncoder(
         }
     }
 
+    private fun requestSyncFrame(codec: MediaCodec? = mediaCodec) {
+        if (codec == null) return
+        try {
+            val syncBundle = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            }
+            codec.setParameters(syncBundle)
+        } catch (e: Exception) {
+            Log.w(TAG, "Aviso ao requisitar keyframe (PARAMETER_KEY_REQUEST_SYNC_FRAME)", e)
+        }
+    }
+
     private fun drainLoop() {
         val codec = mediaCodec ?: return
         Log.d(TAG, "Loop de drenagem de vídeo iniciado em thread dedicada: ${Thread.currentThread().name}")
 
-        while (isRunning && !Thread.currentThread().isInterrupted) {
-            if (isPaused) {
-                try {
-                    Thread.sleep(20)
-                } catch (_: InterruptedException) {
-                    break
-                }
-                continue
-            }
-
+        while (isRunning && !syncCoordinator.isStopping && !Thread.currentThread().isInterrupted) {
             val outputBufferIndex = try {
                 codec.dequeueOutputBuffer(bufferInfo, 10_000L)
             } catch (e: Exception) {
@@ -291,37 +296,33 @@ class ScreenVideoEncoder(
                 }
                 outputBufferIndex >= 0 -> {
                     val outputBuffer = codec.getOutputBuffer(outputBufferIndex)
-                    if (outputBuffer != null && bufferInfo.size > 0) {
-                        val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                        val isKeyFrame = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                    val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    val isKeyFrame = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
 
-                        if (!isConfig && !isPaused) {
-                            // TAREFA 1: Alinhamento do Primeiro Frame baseado no primeiro I-Frame com BUFFER_FLAG_KEY_FRAME
-                            if (firstVideoPtsUs < 0L) {
-                                if (isKeyFrame) {
-                                    firstVideoPtsUs = bufferInfo.presentationTimeUs
-                                    Log.d(TAG, "Primeiro I-Frame (Key Frame) capturado com sucesso. PTS inicial: $firstVideoPtsUs us")
-                                } else {
-                                    // Descarta frames intermediários até o primeiro I-Frame para evitar salto para 00:02 na Galeria
-                                    codec.releaseOutputBuffer(outputBufferIndex, false)
-                                    continue
+                    if (outputBuffer != null && bufferInfo.size > 0 && !isConfig) {
+                        when (val decision = syncCoordinator.onVideoFrameAvailable(bufferInfo.presentationTimeUs, isKeyFrame)) {
+                            RecordingPauseSyncCoordinator.VideoFrameDecision.Drop -> {
+                                // Durante pausa ou barreira IDR pós-retomada: descarta frame em trânsito sem fechar VirtualDisplay
+                                if (syncCoordinator.awaitingResumeKeyframe && syncCoordinator.droppedResumeFramesCount == 5) {
+                                    // Reforço discreto de pedido de IDR caso o encoder ainda não tenha emitido keyframe
+                                    requestSyncFrame(codec)
                                 }
                             }
+                            is RecordingPauseSyncCoordinator.VideoFrameDecision.Write -> {
+                                if (decision.releasedResumeBarrier) {
+                                    Log.d(
+                                        TAG,
+                                        "Barreira de retomada liberada (fallback=${decision.usedFallbackWithoutKeyframe}): " +
+                                            "adjustedVideoPtsUs=${decision.adjustedPtsUs}, audioAnchorUs=${syncCoordinator.audioSegmentBasePtsUs}"
+                                    )
+                                }
+                                outputBuffer.position(bufferInfo.offset)
+                                outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
+                                bufferInfo.presentationTimeUs = decision.adjustedPtsUs
 
-                            outputBuffer.position(bufferInfo.offset)
-                            outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
-
-                            val normalizedPts = (bufferInfo.presentationTimeUs - firstVideoPtsUs).coerceAtLeast(0L)
-                            val finalPts = if (lastVideoPtsUs < 0L) {
-                                normalizedPts
-                            } else {
-                                maxOf(normalizedPts, lastVideoPtsUs + 1L)
+                                // Escreve os frames no MediaMuxer sincronizado
+                                muxerManager.writeSampleData(videoTrackIndex, outputBuffer, bufferInfo)
                             }
-                            lastVideoPtsUs = finalPts
-                            bufferInfo.presentationTimeUs = finalPts
-
-                            // Escreve os frames no MediaMuxer sincronizado
-                            muxerManager.writeSampleData(videoTrackIndex, outputBuffer, bufferInfo)
                         }
                     }
                     codec.releaseOutputBuffer(outputBufferIndex, false)
@@ -337,17 +338,19 @@ class ScreenVideoEncoder(
     }
 
     fun pause() {
-        isPaused = true
-        Log.d(TAG, "ScreenVideoEncoder pausado")
+        syncCoordinator.pause()
+        Log.d(TAG, "ScreenVideoEncoder pausado (dreno com descarte ativo; VirtualDisplay preservado)")
     }
 
     fun resume() {
-        isPaused = false
-        Log.d(TAG, "ScreenVideoEncoder retomado")
+        syncCoordinator.resume()
+        requestSyncFrame()
+        Log.d(TAG, "ScreenVideoEncoder retomado — aguardando Keyframe IDR via PARAMETER_KEY_REQUEST_SYNC_FRAME")
     }
 
     fun stop() {
         isRunning = false
+        syncCoordinator.markStopping()
         try {
             mediaCodec?.signalEndOfInputStream()
         } catch (e: Exception) {

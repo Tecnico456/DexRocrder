@@ -11,15 +11,18 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
-    <!-- Foreground Service types for Android 14 (API 34+) -->
+    <!-- Foreground Service types for Android 14/15 (API 34/35+) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
 
-    <!-- Hardware Camera features marked as optional for broad compatibility -->
+    <!-- Hardware Camera & USB Host features marked as optional for broad compatibility -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.front" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <application
         android:name=".DexRecorderApplication"
@@ -54,10 +57,11 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection|microphone" />
 
-        <!-- Floating UI & Tools Service -->
+        <!-- Floating UI & Tools Service (promotes to camera/connectedDevice FGS while Facecam is active; shortService guarantees safe FGS handshake fallback on Android 14/15/16) -->
         <service
             android:name=".service.FloatingOverlayService"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="camera|connectedDevice|shortService" />
 
     </application>
 

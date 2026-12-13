@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -12,6 +13,8 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
+import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -20,11 +23,18 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import com.example.camera.UsbCameraDeviceManager
+import com.example.camera.UsbPermissionRequestResult
+import com.example.model.FacecamSourceType
+import com.example.model.RecordingStatus
 import com.example.model.ScreenCaptureMode
 import com.example.model.createConfiguredScreenCaptureIntent
+import com.example.overlay.OverlayDisplayMetrics
 import com.example.service.FloatingOverlayService
 import com.example.service.ScreenRecordingService
+import com.example.ui.DexKeyboardShortcut
 import com.example.ui.DexRecorderApp
+import com.example.ui.KeyboardShortcutDispatcher
 import com.example.ui.theme.MyApplicationTheme
 import com.example.viewmodel.MainViewModel
 
@@ -74,6 +84,10 @@ class MainActivity : ComponentActivity() {
         // Registra launchers no ciclo de vida da Activity antes do onStart
         setupActivityResultLaunchers()
 
+        // Registra detecção Plug & Play de câmeras USB (UVC) para atualizar badge em tempo real
+        UsbCameraDeviceManager.ensureRegistered(this)
+        OverlayDisplayMetrics.rememberActiveDisplayId(OverlayDisplayMetrics.getActiveDisplayId(this))
+
         // Exibe imediatamente a Barra de Controle na Notificação (estado PRONTO 00:00) se já possuir permissão
         if (!ScreenRecordingService.isStartingOrRecording) {
             ScreenRecordingService.showOrUpdateControlNotification(this)
@@ -87,6 +101,8 @@ class MainActivity : ComponentActivity() {
 
         // TAREFA 3: Bola Flutuante ativa automaticamente ao iniciar o App
         ensureFloatingBallStartedOnLaunch()
+        // Pílula Flutuante (Modo DeX) em Standby ao abrir o app (somente se canDrawOverlays já estiver concedido)
+        ensureDexMiniBarStartedOnLaunch()
 
         if (triggeredFromExternalControl) {
             handleExternalControlIntent(intent)
@@ -163,24 +179,166 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        val serviceIntent = Intent(this, FloatingOverlayService::class.java).apply {
-            action = toolAction
+        if (toolAction == FloatingOverlayService.ACTION_TOGGLE_FACECAM) {
+            launchFacecamOverlayService(toolAction)
+        } else {
+            val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(this)
+            startService(Intent(this, FloatingOverlayService::class.java).apply {
+                action = toolAction
+                putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
+            })
+            minimizeAppWindow()
         }
-        startService(serviceIntent)
-        minimizeAppWindow()
+    }
+
+    private fun launchFacecamOverlayService(actionName: String) {
+        if (actionName == FloatingOverlayService.ACTION_TOGGLE_FACECAM && FloatingOverlayService.isFacecamActive) {
+            runCatching {
+                startService(Intent(this, FloatingOverlayService::class.java).apply {
+                    action = FloatingOverlayService.ACTION_CLOSE_FACECAM
+                })
+            }
+            return
+        }
+        val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(this)
+        val serviceIntent = Intent(this, FloatingOverlayService::class.java).apply {
+            action = actionName
+            putExtra(FloatingOverlayService.EXTRA_STARTED_AS_FOREGROUND, false)
+            putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
+        }
+        // Activity visível em primeiro plano: usa startService() normal (imune a ForegroundServiceDidNotStartInTimeException)
+        runCatching { startService(serviceIntent) }
+            .onFailure { err ->
+                FloatingOverlayService.reportFacecamError(
+                    "Falha ao iniciar serviço da Webcam (${err.javaClass.simpleName}: ${err.message ?: "erro"})"
+                )
+            }
     }
 
     override fun onResume() {
         super.onResume()
+        OverlayDisplayMetrics.rememberActiveDisplayId(OverlayDisplayMetrics.getActiveDisplayId(this))
+        UsbCameraDeviceManager.refreshDevices(this)
         // Garante que a Barra de Controle na Notificação esteja visível no estado ocioso
         // sem sobrescrever a notificação de gravação ou disparar atualizações extras durante o prompt de captura
         if (!ScreenRecordingService.isStartingOrRecording && !isAwaitingCapturePermission) {
             ScreenRecordingService.showOrUpdateControlNotification(this)
         }
         // Caso o usuário retorne da tela de permissão de sobreposição com ela aceita,
-        // inicia a bola flutuante automaticamente se a opção estiver ativa.
+        // inicia a bola flutuante e a Pílula DeX automaticamente se as opções estiverem ativas.
         if (viewModel.settings.value.showFloatingBall && Settings.canDrawOverlays(this)) {
             startFloatingBallService()
+        }
+        ensureDexMiniBarStartedOnLaunch()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        OverlayDisplayMetrics.rememberActiveDisplayId(OverlayDisplayMetrics.getActiveDisplayId(this))
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val focused = currentFocus
+        val isTextInputFocused = focused is EditText || focused?.onCheckIsTextEditor() == true
+        val shortcut = KeyboardShortcutDispatcher.resolveKeyEvent(
+            event = event,
+            isTextInputFocused = isTextInputFocused,
+            isHelpOpen = viewModel.isHelpSheetOpen.value
+        )
+        if (shortcut != null) {
+            handleKeyboardShortcut(shortcut)
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun showShortcutToast(message: String) {
+        runCatching {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun handleKeyboardShortcut(shortcut: DexKeyboardShortcut) {
+        val status = ScreenRecordingService.recordingStatus.value
+        val isRecording = status is RecordingStatus.Recording
+        val isPaused = status is RecordingStatus.Paused
+        val isActiveSession = ScreenRecordingService.isStartingOrRecording || isRecording || isPaused
+
+        when (shortcut) {
+            DexKeyboardShortcut.START_RECORDING -> {
+                if (!isActiveSession) {
+                    minimizeAfterCaptureApproval = true
+                    startRecordingWorkflow()
+                    showShortcutToast("Iniciando gravação (Ctrl + R)")
+                } else {
+                    showShortcutToast("Gravação já está em andamento")
+                }
+            }
+            DexKeyboardShortcut.STOP_RECORDING -> {
+                if (isRecording || isPaused) {
+                    viewModel.stopRecording(this)
+                    showShortcutToast("Gravação encerrada (Ctrl + S)")
+                } else {
+                    showShortcutToast("Nenhuma gravação ativa")
+                }
+            }
+            DexKeyboardShortcut.PAUSE_RESUME_RECORDING -> {
+                when {
+                    isRecording -> {
+                        viewModel.pauseRecording(this)
+                        showShortcutToast("Gravação pausada (Ctrl + P)")
+                    }
+                    isPaused -> {
+                        viewModel.resumeRecording(this)
+                        showShortcutToast("Gravação retomada (Ctrl + P)")
+                    }
+                    else -> showShortcutToast("Nenhuma gravação ativa")
+                }
+            }
+            DexKeyboardShortcut.TOGGLE_FACECAM -> {
+                if (FloatingOverlayService.isFacecamActive) {
+                    viewModel.closeFacecamOverlay(this)
+                    showShortcutToast("Webcam desativada")
+                } else if (Settings.canDrawOverlays(this) &&
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    launchFacecamOverlayService(FloatingOverlayService.ACTION_TOGGLE_FACECAM)
+                    showShortcutToast("Webcam ativada")
+                } else {
+                    handleExternalToolToggle(FloatingOverlayService.ACTION_TOGGLE_FACECAM)
+                }
+            }
+            DexKeyboardShortcut.SWITCH_CAMERA -> {
+                val nextSource = viewModel.switchFacecamSourceQuick(this)
+                showShortcutToast("Câmera: ${nextSource.title}")
+            }
+            DexKeyboardShortcut.TOGGLE_MIC -> {
+                val feedback = viewModel.toggleMicrophoneShortcut()
+                showShortcutToast(feedback)
+            }
+            DexKeyboardShortcut.TOGGLE_BRUSH -> {
+                if (Settings.canDrawOverlays(this)) {
+                    val willActivate = !FloatingOverlayService.isBrushActive
+                    viewModel.toggleBrushOverlay(this)
+                    showShortcutToast(if (willActivate) "Pincel ativado" else "Pincel desativado")
+                } else {
+                    handleExternalToolToggle(FloatingOverlayService.ACTION_TOGGLE_BRUSH)
+                }
+            }
+            DexKeyboardShortcut.TOGGLE_MINI_BAR_COLLAPSE -> {
+                if (Settings.canDrawOverlays(this)) {
+                    viewModel.toggleMiniBarCollapse(this)
+                    showShortcutToast("Pílula flutuante alternada")
+                } else {
+                    showShortcutToast("Conceda permissão de sobreposição para usar a Pílula")
+                }
+            }
+            DexKeyboardShortcut.TOGGLE_HELP -> {
+                viewModel.toggleHelpSheet()
+            }
+            DexKeyboardShortcut.CLOSE_HELP -> {
+                viewModel.setHelpSheetOpen(false)
+            }
         }
     }
 
@@ -226,11 +384,22 @@ class MainActivity : ComponentActivity() {
             if (toolAction != null) {
                 pendingOverlayToolAction = null
                 if (toolAction == FloatingOverlayService.ACTION_TOGGLE_FACECAM && cameraGranted && Settings.canDrawOverlays(this)) {
-                    val serviceIntent = Intent(this, FloatingOverlayService::class.java).apply {
-                        action = toolAction
+                    val currentSettings = viewModel.settings.value
+                    if (currentSettings.facecamSource == FacecamSourceType.USB_UVC) {
+                        val permRes = UsbCameraDeviceManager.requestUsbPermissionIfCameraGranted(
+                            context = this,
+                            preferredKey = currentSettings.facecamPreferredUsbDeviceKey
+                        )
+                        if (permRes == UsbPermissionRequestResult.ALREADY_GRANTED) {
+                            launchFacecamOverlayService(toolAction)
+                        } else if (permRes == UsbPermissionRequestResult.REQUESTED) {
+                            Toast.makeText(this, "Autorize o acesso USB para abrir a Webcam.", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this, "Nenhuma câmera USB detectada.", Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        launchFacecamOverlayService(toolAction)
                     }
-                    startService(serviceIntent)
-                    minimizeAppWindow()
                 }
             }
 
@@ -250,6 +419,7 @@ class MainActivity : ComponentActivity() {
                 if (viewModel.settings.value.showFloatingBall) {
                     startFloatingBallService()
                 }
+                ensureDexMiniBarStartedOnLaunch()
                 val toolAction = pendingOverlayToolAction
                 if (toolAction != null) {
                     pendingOverlayToolAction = null
@@ -312,12 +482,34 @@ class MainActivity : ComponentActivity() {
 
     private fun startFloatingBallService() {
         try {
+            val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(this)
             val intent = Intent(this, FloatingOverlayService::class.java).apply {
                 action = FloatingOverlayService.ACTION_SHOW_BALL
+                putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
             }
             startService(intent)
         } catch (e: Exception) {
             Log.e(tag, "Erro ao iniciar serviço da Bola Flutuante", e)
+        }
+    }
+
+    /**
+     * Inicia a Pílula Flutuante (Modo DeX) em modo Pronto ao abrir o app.
+     * Verifica sempre Settings.canDrawOverlays(this) antes para jamais disparar erro
+     * nem abrir ecrã inesperado de permissão no arranque.
+     */
+    private fun ensureDexMiniBarStartedOnLaunch() {
+        if (!Settings.canDrawOverlays(this)) return
+        if (!FloatingOverlayService.shouldShowDexMiniBarInStandby(this)) return
+        try {
+            val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(this)
+            val intent = Intent(this, FloatingOverlayService::class.java).apply {
+                action = FloatingOverlayService.ACTION_SYNC_MINI_BAR
+                putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
+            }
+            startService(intent)
+        } catch (e: Exception) {
+            Log.w(tag, "Não foi possível sincronizar a Pílula Flutuante no arranque", e)
         }
     }
 
@@ -401,10 +593,12 @@ class MainActivity : ComponentActivity() {
      * PASSO 3: Inicia o Foreground Service somente com dados válidos e autorização confirmada.
      */
     private fun startSafeRecordingService(resultCode: Int, data: Intent) {
+        val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(this)
         val serviceIntent = Intent(this, ScreenRecordingService::class.java).apply {
             action = ScreenRecordingService.ACTION_START
             putExtra(ScreenRecordingService.EXTRA_RESULT_CODE, resultCode)
             putExtra(ScreenRecordingService.EXTRA_RESULT_DATA, data)
+            putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

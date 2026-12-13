@@ -1,10 +1,16 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -77,13 +83,17 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.camera.UsbPermissionRequestResult
 import com.example.model.AudioCaptureMode
+import com.example.model.FacecamSourceType
 import com.example.model.FpsOption
 import com.example.model.RecordingSettings
 import com.example.model.RecordingStatus
 import com.example.model.ResolutionOption
 import com.example.model.ScreenCaptureMode
 import com.example.model.SettingsPreferences
+import com.example.model.UsbCameraDeviceInfo
+import com.example.overlay.OverlayDisplayMetrics
 import com.example.service.FloatingOverlayService
 import com.example.service.ScreenRecordingService
 import com.example.ui.theme.CyanAccent
@@ -104,13 +114,130 @@ fun RecordDashboardScreen(
     val context = LocalContext.current
     val status by viewModel.recordingStatus.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val isFacecamActive by viewModel.isFacecamActive.collectAsStateWithLifecycle()
+    val usbCameraDevices by viewModel.usbCameraDevices.collectAsStateWithLifecycle()
+    val supportedUvcResolutions by viewModel.supportedUvcResolutions.collectAsStateWithLifecycle()
+    val facecamLastError by viewModel.facecamLastError.collectAsStateWithLifecycle()
+    val latestCrashReport by viewModel.latestCrashReport.collectAsStateWithLifecycle()
 
-    // TAREFA 3 & 4: Sincroniza apenas a Bola Flutuante com settings.showFloatingBall sem encerrar outros overlays ativos
+    var showFacecamSheet by remember { mutableStateOf(false) }
+    var pendingCameraAction by remember { mutableStateOf<String?>(null) }
+
+    // Ordem obrigatória Android 14/15/16: solicita CAMERA antes de abrir Facecam ou chamar UsbManager.requestPermission()
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingCameraAction
+        pendingCameraAction = null
+        if (!granted) {
+            val errMsg = "Permissão de Câmera obrigatória para usar Facecam ou Câmera USB."
+            viewModel.reportFacecamError(errMsg)
+            Toast.makeText(context, errMsg, Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+        when (action) {
+            "usb_permission" -> {
+                val res = viewModel.requestUsbCameraPermission(context)
+                if (res == UsbPermissionRequestResult.ALREADY_GRANTED) {
+                    Toast.makeText(context, "Permissão USB já está concedida.", Toast.LENGTH_SHORT).show()
+                } else if (res == UsbPermissionRequestResult.NO_DEVICE_FOUND) {
+                    val msg = "Nenhuma câmera USB conectada."
+                    viewModel.reportFacecamError(msg)
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+            "toggle_facecam" -> {
+                if (settings.facecamSource == FacecamSourceType.USB_UVC) {
+                    val res = viewModel.requestUsbCameraPermission(context)
+                    if (res == UsbPermissionRequestResult.ALREADY_GRANTED) {
+                        viewModel.toggleFacecamOverlay(context)
+                    } else if (res == UsbPermissionRequestResult.REQUESTED) {
+                        Toast.makeText(context, "Autorize o acesso USB para abrir a Webcam.", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val msg = "Nenhuma câmera USB conectada."
+                        viewModel.reportFacecamError(msg)
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    viewModel.toggleFacecamOverlay(context)
+                }
+            }
+        }
+    }
+
+    fun triggerSafeFacecamToggle() {
+        if (!Settings.canDrawOverlays(context)) {
+            val msg = "Ative a permissão 'Exibir sobre outros apps' para abrir a Webcam flutuante."
+            viewModel.reportFacecamError(msg)
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            runCatching { context.startActivity(intent) }
+            return
+        }
+        if (isFacecamActive) {
+            viewModel.closeFacecamOverlay(context)
+            return
+        }
+        val hasCamera = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasCamera) {
+            pendingCameraAction = "toggle_facecam"
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            return
+        }
+        if (settings.facecamSource == FacecamSourceType.USB_UVC) {
+            viewModel.refreshUsbCameras(context)
+            val res = viewModel.requestUsbCameraPermission(context)
+            when (res) {
+                UsbPermissionRequestResult.ALREADY_GRANTED -> viewModel.toggleFacecamOverlay(context)
+                UsbPermissionRequestResult.REQUESTED ->
+                    Toast.makeText(context, "Autorize a câmera USB no diálogo do sistema.", Toast.LENGTH_SHORT).show()
+                UsbPermissionRequestResult.NO_DEVICE_FOUND -> {
+                    val msg = "Nenhuma câmera USB detectada no barramento USB."
+                    viewModel.reportFacecamError(msg)
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+                UsbPermissionRequestResult.CAMERA_PERMISSION_REQUIRED -> {
+                    pendingCameraAction = "toggle_facecam"
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            }
+        } else {
+            viewModel.toggleFacecamOverlay(context)
+        }
+    }
+
+    fun triggerSafeUsbPermissionRequest() {
+        val hasCamera = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasCamera) {
+            pendingCameraAction = "usb_permission"
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            return
+        }
+        val res = viewModel.requestUsbCameraPermission(context)
+        if (res == UsbPermissionRequestResult.ALREADY_GRANTED) {
+            Toast.makeText(context, "Permissão USB já está concedida.", Toast.LENGTH_SHORT).show()
+        } else if (res == UsbPermissionRequestResult.NO_DEVICE_FOUND) {
+            Toast.makeText(context, "Nenhuma câmera USB detectada.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // TAREFA 3 & 4: Sincroniza apenas a Bola Flutuante com settings.showFloatingBall no display ativo (incluindo DeX)
     LaunchedEffect(settings.showFloatingBall) {
         if (settings.showFloatingBall) {
             if (Settings.canDrawOverlays(context)) {
+                val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(context)
                 val intent = Intent(context, FloatingOverlayService::class.java).apply {
                     action = FloatingOverlayService.ACTION_SHOW_BALL
+                    putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
                 }
                 context.startService(intent)
             }
@@ -119,6 +246,12 @@ fun RecordDashboardScreen(
                 action = FloatingOverlayService.ACTION_HIDE_BALL
             }
             context.startService(hideIntent)
+        }
+    }
+
+    LaunchedEffect(showFacecamSheet) {
+        if (showFacecamSheet) {
+            viewModel.refreshUsbCameras(context)
         }
     }
 
@@ -160,14 +293,48 @@ fun RecordDashboardScreen(
             onFpsChange = { viewModel.setFps(it) }
         )
 
-        // Floating Ball & Screen Tools (SYSTEM_ALERT_WINDOW)
+        // Floating Ball & Screen Tools (SYSTEM_ALERT_WINDOW + Webcam Pro / USB UVC)
         FloatingToolsCard(
             context = context,
             settings = settings,
+            isFacecamActive = isFacecamActive,
+            usbCameraDevices = usbCameraDevices,
             onToggleBall = { viewModel.toggleFloatingBall(context, it) },
             onOpacityChange = { viewModel.updateFloatingOpacity(context, it) },
             onBubbleSizeChange = { viewModel.updateFloatingBubbleSize(context, it) },
-            onResetBubbleSize = { viewModel.resetFloatingBubbleSize(context) }
+            onResetBubbleSize = { viewModel.resetFloatingBubbleSize(context) },
+            onToggleFacecam = { triggerSafeFacecamToggle() },
+            onOpenFacecamSettings = {
+                viewModel.refreshUsbCameras(context)
+                showFacecamSheet = true
+            }
+        )
+    }
+
+    if (showFacecamSheet) {
+        FacecamSettingsSheet(
+            settings = settings,
+            isFacecamActive = isFacecamActive,
+            usbDevices = usbCameraDevices,
+            supportedUvcResolutions = supportedUvcResolutions,
+            facecamLastError = facecamLastError,
+            onDismissError = { viewModel.clearFacecamLastError() },
+            latestCrashReport = latestCrashReport,
+            onClearCrashReport = { viewModel.clearCrashDiagnostics(context) },
+            onDismiss = { showFacecamSheet = false },
+            onRefreshUsb = { viewModel.refreshUsbCameras(context) },
+            onSelectSource = { viewModel.setFacecamSource(context, it) },
+            onSelectUsbDevice = { viewModel.setPreferredUsbDevice(context, it) },
+            onRequestUsbPermission = { triggerSafeUsbPermissionRequest() },
+            onSelectUvcResolution = { viewModel.setFacecamUsbResolution(context, it) },
+            onSelectDisplayTarget = { viewModel.setFacecamDisplayTarget(context, it) },
+            onSelectShape = { viewModel.setFacecamShape(context, it) },
+            onSizePercentChange = { viewModel.setFacecamSizePercent(context, it) },
+            onOpacityPercentChange = { viewModel.setFacecamOpacityPercent(context, it) },
+            onMirrorChange = { viewModel.setFacecamMirrorHorizontal(context, it) },
+            onRotationChange = { viewModel.setFacecamRotationDegrees(context, it) },
+            onResetStyle = { viewModel.resetFacecamStyle(context) },
+            onToggleFacecam = { triggerSafeFacecamToggle() }
         )
     }
 }
@@ -685,23 +852,30 @@ private fun VideoQualitySelectorCard(
 private fun FloatingToolsCard(
     context: Context,
     settings: RecordingSettings,
+    isFacecamActive: Boolean,
+    usbCameraDevices: List<UsbCameraDeviceInfo>,
     onToggleBall: (Boolean) -> Unit,
     onOpacityChange: (Float) -> Unit,
     onBubbleSizeChange: (Int) -> Unit,
-    onResetBubbleSize: () -> Unit
+    onResetBubbleSize: () -> Unit,
+    onToggleFacecam: () -> Unit,
+    onOpenFacecamSettings: () -> Unit
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    val hasUsbConnected = usbCameraDevices.isNotEmpty()
 
-    // TAREFA 3: Observa retorno da tela de permissões (ON_RESUME) e inicia a Bola Flutuante imediatamente se ativa
+    // TAREFA 3 & 4: Observa retorno da tela de permissões (ON_RESUME) e inicia a Bola Flutuante no display ativo (DeX/Celular)
     DisposableEffect(lifecycleOwner, settings.showFloatingBall) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 val granted = Settings.canDrawOverlays(context)
                 hasOverlayPermission = granted
                 if (settings.showFloatingBall && granted) {
+                    val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(context)
                     val intent = Intent(context, FloatingOverlayService::class.java).apply {
                         action = FloatingOverlayService.ACTION_SHOW_BALL
+                        putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
                     }
                     context.startService(intent)
                 }
@@ -807,42 +981,117 @@ private fun FloatingToolsCard(
                         colors = SliderDefaults.colors(thumbColor = RedPrimary, activeTrackColor = RedPrimary),
                         modifier = Modifier.testTag("slider_floating_bubble_size")
                     )
+                }
+            }
 
-                    Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                val intent = Intent(context, FloatingOverlayService::class.java).apply {
-                                    action = FloatingOverlayService.ACTION_TOGGLE_FACECAM
-                                }
-                                context.startService(intent)
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.CameraAlt, contentDescription = null, tint = CyanAccent)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Facecam")
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                val intent = Intent(context, FloatingOverlayService::class.java).apply {
-                                    action = FloatingOverlayService.ACTION_TOGGLE_BRUSH
-                                }
-                                context.startService(intent)
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.Edit, contentDescription = null, tint = CyanAccent)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Pincel")
+            // Ferramentas rápidas: Facecam (com ponto discreto USB conectada) + Engrenagem de ajustes + Pincel
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onToggleFacecam,
+                    colors = if (isFacecamActive) {
+                        ButtonDefaults.outlinedButtonColors(
+                            containerColor = RedPrimary.copy(alpha = 0.22f),
+                            contentColor = Color.White
+                        )
+                    } else {
+                        ButtonDefaults.outlinedButtonColors()
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("btn_toggle_facecam")
+                ) {
+                    Box {
+                        Icon(
+                            imageVector = Icons.Default.CameraAlt,
+                            contentDescription = null,
+                            tint = if (isFacecamActive) RedPrimary else CyanAccent
+                        )
+                        if (hasUsbConnected) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .align(Alignment.TopEnd)
+                                    .clip(CircleShape)
+                                    .background(SuccessGreen)
+                                    .border(1.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                                    .testTag("facecam_usb_indicator_dot")
+                            )
                         }
                     }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isFacecamActive) "Facecam ON" else "Facecam",
+                        maxLines = 1
+                    )
                 }
+
+                IconButton(
+                    onClick = onOpenFacecamSettings,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.6f))
+                        .border(
+                            1.dp,
+                            if (hasUsbConnected) SuccessGreen.copy(alpha = 0.65f)
+                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
+                            RoundedCornerShape(12.dp)
+                        )
+                        .testTag("btn_facecam_settings")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = "Configurações de Webcam e Câmera USB",
+                        tint = if (hasUsbConnected) SuccessGreen else CyanAccent
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        if (!Settings.canDrawOverlays(context)) {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:${context.packageName}")
+                            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                            context.startActivity(intent)
+                        } else {
+                            val activeDisplayId = OverlayDisplayMetrics.getActiveDisplayId(context)
+                            val intent = Intent(context, FloatingOverlayService::class.java).apply {
+                                action = FloatingOverlayService.ACTION_TOGGLE_BRUSH
+                                putExtra(FloatingOverlayService.EXTRA_TARGET_DISPLAY_ID, activeDisplayId)
+                            }
+                            context.startService(intent)
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(0.85f)
+                        .height(48.dp)
+                        .testTag("btn_toggle_brush")
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = null, tint = CyanAccent)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Pincel", maxLines = 1)
+                }
+            }
+
+            if (hasUsbConnected) {
+                val activeName = usbCameraDevices.firstOrNull {
+                    it.deviceKey == settings.facecamPreferredUsbDeviceKey
+                }?.displayName ?: usbCameraDevices.first().displayName
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "USB Conectada: $activeName • Toque na engrenagem para configurar.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SuccessGreen,
+                    modifier = Modifier.testTag("facecam_usb_connected_hint")
+                )
             }
         }
     }
